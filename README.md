@@ -28,7 +28,7 @@
 3. **16GB 游戏本防爆内存插件**  
    针对 16GB 内存笔记本默认易触发 OOM 崩溃的痛点，内置低内存主动回收策略、启动前单次后台工作集清理（`EmptyWorkingSet`）以及虚拟内存 `< 48 GB` 时的拦截向导。
 4. **双离线内核 + 完整源码内置**  
-   内置无需编译环境即可运行的 `Release` 与 `Diag` 双版本内核，并随附完整 Git 源码镜像包（`engine\Vice-Tay-source.bundle`）。
+   内置无需编译环境即可运行的 `Release` （不带性能监视器） 与 `Diag` （携带性能监视器）双版本内核，并随附完整 Git 源码镜像包（`engine\Vice-Tay-source.bundle`）。
 
 ## 运行展示
 <img width="664" height="555" alt="testscreenshot" src="https://github.com/user-attachments/assets/bef28aef-a6c4-4c80-80f2-ba836462b940" />
