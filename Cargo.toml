@@ -1,0 +1,42 @@
+[package]
+name = "vicebox"
+version = "1.0.0"
+edition = "2021"
+authors = ["@Swimmer"]
+description = "ViceBox - Lightweight Launcher & 16GB Low-RAM Optimizer: a classic Win32 (Windows 95/2000 look) launcher for the VIctory compatibility layer"
+license = "GPL-3.0-or-later"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "ViceBox"
+path = "src/main.rs"
+
+[dependencies]
+# Raw Win32 only. No GUI framework: the whole interface is CreateWindowExW plus the
+# system's own BUTTON / STATIC classes, drawn by Windows in its classic (pre-visual-styles) look
+# because the executable ships without a common-controls v6 manifest.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Environment",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

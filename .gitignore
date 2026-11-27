@@ -1,0 +1,10 @@
+/target/
+*.exe
+*.ini
+*.log
+/testscreenshot.png
+/screenshot.png
+/saves-backup/*
+!/saves-backup/.gitkeep
+/engine/*.toml
+/engine/*.bundle

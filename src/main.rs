@@ -1,0 +1,2647 @@
+// ViceBox - Lightweight Launcher & 16GB Low-RAM Optimizer
+// Copyright (C) 2026 @Swimmer
+// Licensed under the GNU General Public License v3.0 (GPL-3.0)
+//
+// A classic Win32 launcher for the VIctory compatibility layer.
+//
+// No GUI framework: every control is the system's own BUTTON / STATIC class created with
+// CreateWindowExW, and the executable ships without a common-controls v6 manifest, so Windows
+// draws it in its pre-visual-styles look (Windows 95/2000 style grey, sunken edges).
+//
+// What it does:
+//   - self-check: physical RAM (GlobalMemoryStatusEx) and the commit limit, plus the card and
+//     the processor, both read from the registry; warns when the machine is one of those 16 GB
+//     laptops the engine needs a bigger page file for;
+//   - picks the game folder, writes victory.toml next to the engine;
+//   - starts engine\victory-release.exe or engine\victory-diag.exe with the measured "16 GB
+//     gaming laptop" preset (Series S, 12 GB card budgets, 24-core thread counts);
+//   - maintenance: shader translation (`shaders`), pipeline warm-up (`warm --used`), a copy of
+//     the save folder, and a one-shot EmptyWorkingSet sweep of idle processes before the game
+//     starts (never afterwards).
+
+#![windows_subsystem = "windows"]
+
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FreeLibrary, GetLastError, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontW, CreateSolidBrush, DrawEdge, DrawTextW, FillRect, GetDC, InvalidateRect, ReleaseDC,
+    SetBkMode, SetTextColor, UpdateWindow, BF_ADJUST, BF_RECT, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    EDGE_RAISED, EDGE_SUNKEN, HDC, TRANSPARENT,
+};
+use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::Environment::{SetEnvironmentVariableW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::ProcessStatus::{EmptyWorkingSet, EnumProcesses};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+};
+use windows_sys::Win32::System::SystemInformation::{
+    GetLocalTime, GetLogicalProcessorInformation, GetSystemInfo, GlobalMemoryStatusEx,
+    MEMORYSTATUSEX, RelationProcessorCore, SYSTEM_INFO, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+
+/// DRIVE_FIXED, from the Win32 drive-type enumeration (stable ABI value).
+const DRIVE_FIXED: u32 = 3;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, GetCurrentProcess, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
+    PROCESS_SET_QUOTA, STARTUPINFOW, CREATE_NEW_CONSOLE,
+};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
+use windows_sys::Win32::UI::Shell::{
+    SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW, BIF_RETURNONLYFSDIRS,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+// Static-control and button-state constants (kept here, spelled out, rather than pulled from a
+// module that gates them behind another feature).
+const SS_LEFT: u32 = 0x0000;
+const BST_CHECKED: usize = 1;
+
+/// The Windows 95/2000 3D face colour. Windows 10/11 themes answer 240,240,240 for
+/// COLOR_3DFACE, which looks nothing like 1995: the dialog paints itself in the real thing and
+/// the classic (non-themed) controls inherit it through WM_CTLCOLOR*.
+const CLASSIC_FACE: u32 = 0x00C0_C0C0; // COLORREF 0x00BBGGRR = R192 G192 B192
+
+static FACE_BRUSH: OnceLock<usize> = OnceLock::new();
+
+/// The window size this program wants, kept so it can be put back after a full-screen game
+/// changes the display mode (Windows otherwise squeezes the launcher into a sliver when it
+/// comes back).
+static DESIRED_SIZE: OnceLock<(i32, i32)> = OnceLock::new();
+
+fn face_brush() -> usize {
+    *FACE_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(CLASSIC_FACE) as usize })
+}
+
+/// The classic 8 pt dialog font. DEFAULT_GUI_FONT is Segoe UI on Windows 10/11, which gives the
+/// whole thing away; Microsoft Sans Serif (metrically MS Sans Serif) is the Win95/2000 one and
+/// still falls back to a system CJK face for the Chinese labels.
+static GUI_FONT: OnceLock<usize> = OnceLock::new();
+
+fn gui_font() -> usize {
+    *GUI_FONT.get_or_init(|| unsafe {
+        let face = wide("Microsoft Sans Serif");
+        CreateFontW(-11, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, pcw(&face)) as usize
+    })
+}
+
+// ---------------------------------------------------------------- layout / ids
+
+const CLIENT_W: i32 = 648;
+const CLIENT_H: i32 = 516;
+
+/// Window title, and the footer lines drawn at the bottom of the window. The author's name and
+/// the licence stay in the footer and in the executable's version information, so the title bar
+/// only carries the product and its version.
+const TITLE: &str = "ViceBox V1.0";
+const FOOTER_PRODUCT: &str = "ViceBox - Lightweight Launcher & 16GB Low-RAM Optimizer";
+const FOOTER_LICENSE: &str =
+    "Copyright (C) 2026 @Swimmer · Licensed under the GNU General Public License v3.0 (GPL-3.0)";
+
+const ID_GAME_EDIT: usize = 200;
+const ID_BROWSE: usize = 102;
+const ID_FIX_PAGEFILE: usize = 101;
+
+const ID_KERNEL_RELEASE: usize = 210;
+const ID_KERNEL_DIAG: usize = 211;
+const ID_SERIES_S: usize = 220;
+const ID_SERIES_X: usize = 221;
+const ID_WINDOWED: usize = 230;
+
+const ID_PRESET: usize = 300;
+const ID_CLEAN_MEM: usize = 301;
+
+const ID_LAUNCH: usize = 201;
+const ID_WARM: usize = 202;
+const ID_SHADERS: usize = 203;
+const ID_BACKUP: usize = 204;
+const ID_OPEN_ENGINE: usize = 205;
+
+const ID_T_PHYS: usize = 1000;
+const ID_T_COMMIT: usize = 1001;
+const ID_T_GPU: usize = 1002;
+const ID_T_WARN: usize = 1003;
+const ID_T_PRESET: usize = 1004;
+const ID_T_NOTE: usize = 1005;
+const ID_T_CPU: usize = 1007;
+const ID_T_COPY: usize = 1008;
+const ID_STATUS: usize = 1006;
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// The executable a game folder must contain to be accepted.
+const GAME_EXE: &str = "game_scarlett_master.exe";
+
+// The settings every preset sets: they are about how the engine moves data around, not about how
+// big the machine is, so they do not change from one computer to the next. Everything that DOES
+// depend on the machine (thread counts, card budgets, console) is derived in `preset_settings`.
+const BASE_ENV: &[(&str, &str)] = &[
+    ("VICTORY_TEXTURE_NO_WAIT", "1"),
+    ("VICTORY_RELAY", "2"),
+    ("VICTORY_WIDE_BACK", "1"),
+    ("VICTORY_CARD_REHASH_RUNS", "1"),
+    ("VICTORY_JOIN_COPIES", "1"),
+    ("VICTORY_INDIRECT_WINDOW", "1"),
+    ("VICTORY_RELAY_COPY", "1"),
+    ("VICTORY_CARD_STEPS", "2"),
+    ("VICTORY_TITLE_PRIORITIES", "0"),
+    ("VICTORY_SHOW_AFTER", "1"),
+    ("VICTORY_AMBIENT", "0.8"),
+    ("VICTORY_D3D12_DRED", "light"),
+    ("VICTORY_MAP_THREADS", "auto"),
+    ("VICTORY_PLACED_ORDER", "1"),
+    (
+        "VICTORY_WAVE_WIDE_ONLY",
+        "6f225b641c5b0708,5dc3b25986622949,369cbe906ea72764,2cc4c197ee29e291",
+    ),
+    ("VICTORY_THIN", "1"),
+    ("VICTORY_JOIN_PARTS", "8"),
+    ("VICTORY_UPLOAD_AHEAD", "1"),
+    ("VICTORY_INDIRECT_BATCH", "2"),
+    ("VICTORY_CARD_RESERVE_BUDGETS", "1"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+];
+
+/// Every environment variable this launcher may set, so a preset change can clear the leftovers
+/// of the previous one instead of merging two presets together.
+const MANAGED_ENV: &[&str] = &[
+    "VICTORY_TEXTURE_NO_WAIT",
+    "VICTORY_RELAY",
+    "VICTORY_WIDE_BACK",
+    "VICTORY_CARD_REHASH_RUNS",
+    "VICTORY_JOIN_COPIES",
+    "VICTORY_INDIRECT_WINDOW",
+    "VICTORY_RELAY_COPY",
+    "VICTORY_CARD_STEPS",
+    "VICTORY_TITLE_PRIORITIES",
+    "VICTORY_SHOW_AFTER",
+    "VICTORY_AMBIENT",
+    "VICTORY_D3D12_DRED",
+    "VICTORY_MAP_THREADS",
+    "VICTORY_PLACED_ORDER",
+    "VICTORY_WAVE_WIDE_ONLY",
+    "VICTORY_THIN",
+    "VICTORY_JOIN_PARTS",
+    "VICTORY_UPLOAD_AHEAD",
+    "VICTORY_INDIRECT_BATCH",
+    "VICTORY_CARD_RESERVE_BUDGETS",
+    "VICTORY_CARD_BUFFERS_MIN_KB",
+    "VICTORY_THIN_THREADS",
+    "VICTORY_UNDER_THREADS",
+    "VICTORY_LAND_THREADS",
+    "VICTORY_CARD_BUFFERS_MB",
+    "VICTORY_CARD_WINDOWS_MB",
+    "VICTORY_FULLSCREEN",
+    "VICTORY_PANEL",
+    "VICTORY_GAME_DIR",
+    "VICTORY_FFX_DIR",
+    "VICTORY_SAFE",
+];
+
+// ---------------------------------------------------------------- presets
+
+/// The performance tiers. `Auto` picks one from the memory and card the self-check found, so the
+/// launcher fits a machine it has never seen; the others let the user ask for less or more.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Preset {
+    Auto,
+    Saver,
+    Laptop,
+    Mid,
+    Desktop,
+}
+
+impl Preset {
+    const ALL: [Preset; 5] = [
+        Preset::Auto,
+        Preset::Saver,
+        Preset::Laptop,
+        Preset::Mid,
+        Preset::Desktop,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Preset::Auto => "自动（按自检结果选择）",
+            Preset::Saver => "最低配 · 省内存优先（8GB 内存 / 4GB 显存起）",
+            Preset::Laptop => "笔记本 · 均衡（16GB 内存 / 8GB 显存起）",
+            Preset::Mid => "中配 · 画质优先（32GB 内存 / 12GB 显存起）",
+            Preset::Desktop => "高配 · 台式机（48GB 内存 / 16GB 显存起）",
+        }
+    }
+
+    fn from_id(id: usize) -> Preset {
+        match id {
+            1 => Preset::Saver,
+            2 => Preset::Laptop,
+            3 => Preset::Mid,
+            4 => Preset::Desktop,
+            _ => Preset::Auto,
+        }
+    }
+
+    fn id(self) -> usize {
+        match self {
+            Preset::Auto => 0,
+            Preset::Saver => 1,
+            Preset::Laptop => 2,
+            Preset::Mid => 3,
+            Preset::Desktop => 4,
+        }
+    }
+
+    /// `Auto` follows the memory table: a machine rated "cannot run" gets the thriftiest preset,
+    /// one rated "enough" gets the roomiest.
+    fn resolve(self, ram_tier: Tier) -> Preset {
+        match self {
+            Preset::Auto => match ram_tier {
+                Tier::Enough => Preset::Desktop,
+                Tier::LooksEnough => Preset::Mid,
+                Tier::Barely => Preset::Laptop,
+                _ => Preset::Saver,
+            },
+            other => other,
+        }
+    }
+}
+
+/// What a preset turns into on a given machine.
+struct Settings {
+    /// (thin, under, land) threads.
+    threads: (usize, usize, usize),
+    /// (card buffers, card windows) in MB.
+    budgets: (u64, u64),
+    series_s: bool,
+    note: &'static str,
+}
+
+/// Thread counts from the core count, in the same proportions as the profile that was measured
+/// on this laptop: 24 cores became 12 / 8 / 6. An 8-core machine becomes 6 / 2 / 2, a 32-core one
+/// 24 / 15 / 12, so nothing is tied to one computer.
+fn threads_for(cores: usize, scale_pct: u64) -> (usize, usize, usize) {
+    let cores = cores.clamp(4, 128) as u64;
+    let scaled = |divisor: u64| -> usize {
+        let base = cores / divisor;
+        ((base * scale_pct / 100).max(2)) as usize
+    };
+    (scaled(2), scaled(3), scaled(4))
+}
+
+/// The number of physical cores. `dwNumberOfProcessors` counts logical ones (this laptop reports
+/// 32 for 24 cores), and busying 32 threads on 24 cores is not what was measured, so the physical
+/// count comes from the processor-relationship list. Falls back to the logical count if the call
+/// is unavailable.
+fn physical_cores(logical: usize) -> usize {
+    unsafe {
+        let mut bytes = 0u32;
+        GetLogicalProcessorInformation(std::ptr::null_mut(), &mut bytes);
+        if bytes == 0 {
+            return logical;
+        }
+        let entries = bytes as usize / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+        let mut buf: Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> = Vec::with_capacity(entries + 1);
+        if GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut bytes) == 0 {
+            return logical;
+        }
+        let count = bytes as usize / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+        buf.set_len(count);
+        let cores = buf
+            .iter()
+            .filter(|entry| entry.Relationship == RelationProcessorCore)
+            .count();
+        if cores == 0 {
+            logical
+        } else {
+            cores
+        }
+    }
+}
+
+/// Card budgets from the VRAM, again in the proportions measured here: 12 GB became 1536 MB of
+/// buffers and 1024 MB of windows. Rounded to the nearest 64 MB so a card reporting 12282 MB
+/// still yields the round 1536 rather than 1472 or 1535, and clamped so a 4 GB card does not get
+/// a budget that cannot fit while a 24 GB card does not reserve more than it can use.
+fn budgets_for(vram: u64, buffers_div: u64, windows_div: u64, ceil: (u64, u64)) -> (u64, u64) {
+    let mb = vram / (1024 * 1024);
+    let step = |value: u64| ((value + 32) / 64) * 64;
+    let buffers = if mb == 0 { 512 } else { step(mb / buffers_div.max(1)) };
+    let windows = if mb == 0 { 256 } else { step(mb / windows_div.max(1)) };
+    (buffers.clamp(256, ceil.0), windows.clamp(128, ceil.1))
+}
+
+fn preset_settings(preset: Preset, ram_tier: Tier, cores: usize, vram: u64) -> Settings {
+    let preset = preset.resolve(ram_tier);
+    match preset {
+        Preset::Saver => Settings {
+            threads: threads_for(cores, 75),
+            budgets: budgets_for(vram, 12, 16, (1024, 640)),
+            series_s: true,
+            note: "720p，能省就省：线程与显存预算都收到最低",
+        },
+        Preset::Laptop => Settings {
+            threads: threads_for(cores, 100),
+            budgets: budgets_for(vram, 8, 12, (2048, 1280)),
+            series_s: true,
+            note: "720p + FSR 放大，笔记本的均衡档",
+        },
+        Preset::Mid => Settings {
+            threads: threads_for(cores, 125),
+            budgets: budgets_for(vram, 6, 8, (3072, 1536)),
+            series_s: true,
+            note: "720p + FSR，给足线程与显存预算",
+        },
+        Preset::Desktop => Settings {
+            threads: threads_for(cores, 150),
+            budgets: budgets_for(vram, 4, 6, (6144, 3072)),
+            series_s: false,
+            note: "Series X 原生分辨率，最吃显存，台式机专用",
+        },
+        // resolve() never returns Auto.
+        Preset::Auto => unreachable!(),
+    }
+}
+
+/// The environment a preset means on this machine, in a stable order.
+fn preset_env(preset: Preset, ram_tier: Tier, cores: usize, vram: u64) -> Vec<(String, String)> {
+    let s = preset_settings(preset, ram_tier, cores, vram);
+    let mut out: Vec<(String, String)> = BASE_ENV
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    out.push(("VICTORY_THIN_THREADS".into(), s.threads.0.to_string()));
+    out.push(("VICTORY_UNDER_THREADS".into(), s.threads.1.to_string()));
+    out.push(("VICTORY_LAND_THREADS".into(), s.threads.2.to_string()));
+    out.push(("VICTORY_CARD_BUFFERS_MB".into(), s.budgets.0.to_string()));
+    out.push(("VICTORY_CARD_WINDOWS_MB".into(), s.budgets.1.to_string()));
+    out
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn pcw(s: &[u16]) -> *const u16 {
+    s.as_ptr()
+}
+
+unsafe fn text_of(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn fmt_gib(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / GIB)
+}
+
+unsafe fn set_text(hwnd: HWND, s: &str) {
+    let w = wide(s);
+    SetWindowTextW(hwnd, pcw(&w));
+}
+
+unsafe fn get_text(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    buf.truncate(got.max(0) as usize);
+    text_of(&buf)
+}
+
+// ---------------------------------------------------------------- what the machine has
+
+/// The four tiers of the tables this launcher rates hardware with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tier {
+    Enough,
+    LooksEnough,
+    Barely,
+    Cannot,
+    Unknown,
+}
+
+impl Tier {
+    fn label(self) -> &'static str {
+        match self {
+            Tier::Enough => "足够",
+            Tier::LooksEnough => "看起来够用",
+            Tier::Barely => "勉强够用",
+            Tier::Cannot => "无法运行",
+            Tier::Unknown => "未识别",
+        }
+    }
+
+    /// Green, amber, orange, red; grey for a name the tables do not know.
+    fn color(self) -> u32 {
+        match self {
+            Tier::Enough => 0x0000_7A00,      // RGB(0,122,0)
+            Tier::LooksEnough => 0x0000_78AA, // RGB(170,120,0)
+            Tier::Barely => 0x0000_50C8,      // RGB(200,80,0)
+            Tier::Cannot => 0x0000_00C8,      // RGB(200,0,0)
+            Tier::Unknown => 0x0050_5050,
+        }
+    }
+}
+
+/// Memory, by the table: under 16 GB cannot run, 16 GB barely, 32 GB looks enough, 48 GB and
+/// more is enough. A "16 GB" machine reports about 15.7 GiB, hence the 14.5 step.
+fn classify_ram(bytes: u64) -> Tier {
+    let gib = bytes as f64 / GIB;
+    if gib >= 47.0 {
+        Tier::Enough
+    } else if gib >= 30.0 {
+        Tier::LooksEnough
+    } else if gib >= 14.5 {
+        Tier::Barely
+    } else {
+        Tier::Cannot
+    }
+}
+
+/// The 3- to 5-digit numbers in a model name ("RTX 4080 Laptop" -> [4080], "i9-14900HX" ->
+/// [14900]).
+fn digit_groups(text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut run = String::new();
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            run.push(c);
+        } else if !run.is_empty() {
+            if (3..=5).contains(&run.len()) {
+                out.push(run.parse().unwrap_or(0));
+            }
+            run.clear();
+        }
+    }
+    if (3..=5).contains(&run.len()) {
+        out.push(run.parse().unwrap_or(0));
+    }
+    out
+}
+
+/// The card's tier, from the model number in its name (the rows of the GPU table).
+fn classify_gpu(raw: &str) -> Tier {
+    let up = raw.to_uppercase();
+    let n = digit_groups(&up)
+        .into_iter()
+        .find(|&v| (200..=9999).contains(&v))
+        .unwrap_or(0);
+    // The name is whatever the user put in `DeviceDesc`, so it may not carry the vendor word at
+    // all ("RTX 5090" instead of "NVIDIA GeForce RTX 5090"): the model prefix is enough.
+    let nvidia = up.contains("NVIDIA") || up.contains("GEFORCE") || up.contains("RTX") || up.contains("GTX");
+    let amd = up.contains("AMD") || up.contains("RADEON") || up.contains("RX ");
+    let intel = up.contains("INTEL") || up.contains("ARC");
+    if nvidia {
+        if up.contains("RTX") {
+            return match n {
+                5000..=5999 => {
+                    if n >= 5080 {
+                        Tier::Enough
+                    } else {
+                        Tier::LooksEnough
+                    }
+                }
+                4000..=4999 => {
+                    if n >= 4080 {
+                        Tier::Enough
+                    } else if n >= 4060 {
+                        Tier::LooksEnough
+                    } else {
+                        Tier::Barely
+                    }
+                }
+                3000..=3999 => {
+                    if n >= 3070 {
+                        Tier::LooksEnough
+                    } else {
+                        Tier::Barely
+                    }
+                }
+                2000..=2999 => Tier::Barely,
+                _ => Tier::Unknown,
+            };
+        }
+        // GTX 1660 and below, the old MX series: cannot run, per the table.
+        return Tier::Cannot;
+    }
+    if amd {
+        if up.contains("VEGA") || up.contains("RX 5") {
+            return Tier::Cannot;
+        }
+        // The 7600M XT is the table's floor for AMD laptops.
+        if up.contains("7600M") {
+            return Tier::Enough;
+        }
+        return match n {
+            7900..=7999 | 7800..=7899 => Tier::Enough,
+            6700..=7799 => Tier::LooksEnough,
+            6600..=6699 => Tier::Barely,
+            500..=599 => Tier::Cannot,
+            _ => Tier::Unknown,
+        };
+    }
+    if intel {
+        if up.contains("A770") || up.contains("B580") {
+            return Tier::Enough;
+        }
+        if up.contains("A750") || up.contains("A580") {
+            return Tier::LooksEnough;
+        }
+        if up.contains("A380") {
+            return Tier::Barely;
+        }
+        return Tier::Cannot;
+    }
+    Tier::Unknown
+}
+
+/// The display class GUID, shared by every graphics adapter Windows knows.
+const DISPLAY_CLASS_GUID: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// A `DeviceDesc` value looks like `@oem12.inf,%nvidia_dev.27a0%;NVIDIA GeForce RTX 4080 Laptop
+/// GPU`; only the text after the last `;` is the name. A value the user typed by hand is returned
+/// as it is.
+fn clean_device_desc(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let name = match trimmed.rfind(';') {
+        Some(pos) => &trimmed[pos + 1..],
+        None => trimmed,
+    };
+    name.trim().to_string()
+}
+
+/// The subkeys of a registry key.
+unsafe fn registry_subkeys(key: HKEY) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut name = [0u16; 512];
+        let mut len = name.len() as u32;
+        let rc = RegEnumKeyExW(
+            key,
+            index,
+            name.as_mut_ptr(),
+            &mut len,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if rc != 0 || len == 0 {
+            break;
+        }
+        out.push(text_of(&name[..len as usize]));
+        index += 1;
+    }
+    out
+}
+
+/// Every display device's `DeviceDesc`, keyed by the driver key it points at (`{4d36e968-…}\0000`).
+///
+/// Windows keeps the user-visible adapter name on the device instance under `Enum`, not in the
+/// class key, and that is the value a user can edit to have the launcher see a different card. It
+/// is therefore the one this launcher reads, and it is used exactly as written.
+unsafe fn enum_device_names() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for root in [
+        r"SYSTEM\CurrentControlSet\Enum\PCI",
+        r"SYSTEM\CurrentControlSet\Enum\Root",
+    ] {
+        let path = wide(root);
+        let mut top: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, pcw(&path), 0, KEY_READ, &mut top) != 0 {
+            continue;
+        }
+        for device in registry_subkeys(top) {
+            let device_name = wide(&device);
+            let mut device_key: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(top, pcw(&device_name), 0, KEY_READ, &mut device_key) != 0 {
+                continue;
+            }
+            for instance in registry_subkeys(device_key) {
+                let instance_name = wide(&instance);
+                let mut instance_key: HKEY = std::ptr::null_mut();
+                if RegOpenKeyExW(device_key, pcw(&instance_name), 0, KEY_READ, &mut instance_key)
+                    != 0
+                {
+                    continue;
+                }
+                let class = registry_string(instance_key, "ClassGUID").unwrap_or_default();
+                if class.eq_ignore_ascii_case(DISPLAY_CLASS_GUID) {
+                    if let Some(raw) = registry_string(instance_key, "DeviceDesc") {
+                        let desc = clean_device_desc(&raw);
+                        let driver = registry_string(instance_key, "Driver").unwrap_or_default();
+                        if !desc.is_empty() && !driver.is_empty() {
+                            out.push((driver.to_ascii_lowercase(), desc));
+                        }
+                    }
+                }
+                RegCloseKey(instance_key);
+            }
+            RegCloseKey(device_key);
+        }
+        RegCloseKey(top);
+    }
+    out
+}
+
+/// The display adapter's name and memory, read from the registry.
+///
+/// The class key holds every adapter Windows knows, virtual displays included (this machine lists
+/// a "GameViewer Virtual Display Adapter" beside the real card), so the entries are scored by
+/// their hardware path -- a PCI device beats a software one, a discrete card beats an integrated
+/// one, and anything rooted in `Root\` is pushed to the bottom. The score never looks at the
+/// name, because the name is the part the user edits.
+unsafe fn gpu_name_from_registry() -> Option<(String, u64)> {
+    let names = enum_device_names();
+    let class = wide(&format!(
+        r"SYSTEM\CurrentControlSet\Control\Class\{}",
+        DISPLAY_CLASS_GUID
+    ));
+    let mut key: HKEY = std::ptr::null_mut();
+    if RegOpenKeyExW(HKEY_LOCAL_MACHINE, pcw(&class), 0, KEY_READ, &mut key) != 0 {
+        return None;
+    }
+    let mut best: Option<(i32, String, u64)> = None;
+    for sub in registry_subkeys(key) {
+        let sub_name = wide(&sub);
+        let mut child: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(key, pcw(&sub_name), 0, KEY_READ, &mut child) != 0 {
+            continue;
+        }
+        // The device instance's DeviceDesc first: that is the name the user can set. The class
+        // key's DriverDesc is only a fallback for a device that has no instance entry.
+        let driver_ref = format!("{}\\{}", DISPLAY_CLASS_GUID, sub).to_ascii_lowercase();
+        let name = names
+            .iter()
+            .find(|(reference, _)| *reference == driver_ref)
+            .map(|(_, desc)| desc.clone())
+            .or_else(|| registry_string(child, "DriverDesc").map(|raw| clean_device_desc(&raw)));
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
+            let id = registry_string(child, "MatchingDeviceId")
+                .unwrap_or_default()
+                .to_uppercase();
+            let mut score = 0i32;
+            if id.contains("PCI\\VEN_") {
+                score += 10;
+            }
+            if id.contains("VEN_10DE") || id.contains("VEN_1002") {
+                score += 8;
+            } else if id.contains("VEN_8086") {
+                score += 3; // an integrated GPU still beats a software adapter
+            }
+            if id.starts_with("ROOT\\") || id.contains("\\SWD\\") {
+                score -= 100;
+            }
+            if best.as_ref().is_none_or(|(best_score, _, _)| score > *best_score) {
+                // The card's own memory is in the same key; it is not shown, but the presets size
+                // their budgets from it.
+                let vram = registry_u64(child, "HardwareInformation.qwMemorySize").unwrap_or(0);
+                best = Some((score, name, vram));
+            }
+        }
+        RegCloseKey(child);
+    }
+    RegCloseKey(key);
+    best.map(|(_, name, vram)| (name, vram))
+}
+
+/// A REG_QWORD value.
+unsafe fn registry_u64(key: HKEY, value: &str) -> Option<u64> {
+    let name = wide(value);
+    let mut kind = 0u32;
+    let mut bytes = 0u32;
+    if RegQueryValueExW(
+        key,
+        pcw(&name),
+        std::ptr::null_mut(),
+        &mut kind,
+        std::ptr::null_mut(),
+        &mut bytes,
+    ) != 0
+        || bytes < 8
+    {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    let mut got = 8u32;
+    if RegQueryValueExW(
+        key,
+        pcw(&name),
+        std::ptr::null_mut(),
+        &mut kind,
+        buf.as_mut_ptr(),
+        &mut got,
+    ) != 0
+    {
+        return None;
+    }
+    Some(u64::from_le_bytes(buf))
+}
+
+/// The letters right after a model number ("I7-13700H" -> "H", "I5-13600K" -> "K").
+fn model_suffix(text: &str, n: u32) -> String {
+    let needle = n.to_string();
+    let Some(pos) = text.find(&needle) else {
+        return String::new();
+    };
+    text[pos + needle.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_uppercase()
+}
+
+/// The processor's tier, from its model name (the rows of the CPU table). Intel models carry
+/// their generation in the leading digits (`i5-10400` -> generation 10, `i9-13950HX` -> 13);
+/// AMD Ryzen ones are banded by series, as the table bands them.
+fn classify_cpu(raw: &str) -> Tier {
+    let up = raw.to_uppercase();
+    let n = digit_groups(&up)
+        .into_iter()
+        .find(|&v| (100..=99999).contains(&v))
+        .unwrap_or(0);
+    let intel = up.contains("INTEL")
+        || up.contains("CELERON")
+        || up.contains("PENTIUM")
+        || up.contains("ULTRA");
+    // "16-Core Processor" in an AMD name also says CORE, so AMD is settled first.
+    let amd = up.contains("RYZEN") || up.contains("AMD");
+    if intel && !amd {
+        if up.contains("CELERON") || up.contains("PENTIUM") || up.contains("ATOM") {
+            return Tier::Cannot;
+        }
+        if up.contains("ULTRA 9") || up.contains("ULTRA 7") {
+            return Tier::Enough;
+        }
+        if up.contains("ULTRA 5") {
+            return Tier::LooksEnough;
+        }
+        let (generation, sku) = if n >= 1000 { (n / 1000, n % 1000) } else { (0, 0) };
+        // The letters right after the model number: H/HX/U/P/G mean a laptop part, K/F/T a
+        // desktop one. The table rates the two columns differently (i7-13700H looks enough,
+        // i7-13700K is above the i5-13600K floor).
+        let suffix = model_suffix(&up, n);
+        let laptop = suffix.chars().any(|c| "HUPG".contains(c));
+        let segment = if up.contains("I9") {
+            9
+        } else if up.contains("I7") {
+            7
+        } else if up.contains("I5") {
+            5
+        } else if up.contains("I3") {
+            3
+        } else {
+            0
+        };
+        return match segment {
+            // The table's floor for Intel is "13/14th gen i5-13600K and above", and it names the
+            // HX parts (i9-13950HX) as desktop-class.
+            9 => {
+                if suffix.starts_with("HX") || (generation >= 12 && !laptop) {
+                    Tier::Enough
+                } else if generation >= 11 {
+                    Tier::LooksEnough
+                } else if generation >= 8 {
+                    Tier::Barely
+                } else {
+                    Tier::Cannot
+                }
+            }
+            7 => {
+                if generation >= 13 && !laptop {
+                    Tier::Enough
+                } else if generation >= 11 {
+                    Tier::LooksEnough
+                } else if generation >= 8 {
+                    Tier::Barely
+                } else {
+                    Tier::Cannot
+                }
+            }
+            5 => {
+                if generation >= 13 && !laptop && sku >= 600 {
+                    Tier::Enough
+                } else if generation >= 12 {
+                    Tier::LooksEnough
+                } else if generation >= 8 {
+                    Tier::Barely
+                } else {
+                    Tier::Cannot
+                }
+            }
+            3 => Tier::Cannot,
+            _ => Tier::Unknown,
+        };
+    }
+    if up.contains("RYZEN") || up.contains("AMD") {
+        if up.contains("ATHLON") || up.contains("FX-") || up.contains("A10") || up.contains("A8") {
+            return Tier::Cannot;
+        }
+        let segment = if up.contains("RYZEN 9") {
+            9
+        } else if up.contains("RYZEN 7") {
+            7
+        } else if up.contains("RYZEN 5") {
+            5
+        } else if up.contains("RYZEN 3") {
+            3
+        } else {
+            0
+        };
+        if segment == 3 && n < 2000 {
+            return Tier::Cannot;
+        }
+        // 7000 and 9000 series are the table's "enough"; 5000 and 6000 look enough; 2000-4000
+        // barely.
+        return if n >= 7000 {
+            Tier::Enough
+        } else if n >= 5000 {
+            Tier::LooksEnough
+        } else if n >= 2000 {
+            Tier::Barely
+        } else {
+            Tier::Cannot
+        };
+    }
+    Tier::Unknown
+}
+
+/// The processor name, from the registry's hardware description key.
+unsafe fn cpu_name_from_registry() -> Option<String> {
+    let sub = wide(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
+    let mut key: HKEY = std::ptr::null_mut();
+    if RegOpenKeyExW(HKEY_LOCAL_MACHINE, pcw(&sub), 0, KEY_READ, &mut key) != 0 {
+        return None;
+    }
+    let name = registry_string(key, "ProcessorNameString");
+    RegCloseKey(key);
+    name
+}
+
+unsafe fn registry_string(key: HKEY, value: &str) -> Option<String> {
+    let name = wide(value);
+    let mut kind = 0u32;
+    let mut bytes = 0u32;
+    if RegQueryValueExW(
+        key,
+        pcw(&name),
+        std::ptr::null_mut(),
+        &mut kind,
+        std::ptr::null_mut(),
+        &mut bytes,
+    ) != 0
+        || bytes == 0
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; bytes as usize + 2];
+    if RegQueryValueExW(
+        key,
+        pcw(&name),
+        std::ptr::null_mut(),
+        &mut kind,
+        buf.as_mut_ptr(),
+        &mut bytes,
+    ) != 0
+    {
+        return None;
+    }
+    let units: Vec<u16> = buf
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some(text_of(&units))
+}
+
+// ---------------------------------------------------------------- state
+
+struct State {
+    hwnd: isize,
+    game_dir: PathBuf,
+    phys_bytes: u64,
+    commit_limit: u64,
+    commit_free: u64,
+    gpu_name: String,
+    gpu_tier: Tier,
+    vram_bytes: u64,
+    cpu_name: String,
+    cpu_tier: Tier,
+    cpu_cores: usize,
+    logical_cores: usize,
+    ram_tier: Tier,
+    warn: bool,
+    kernel_release: bool,
+    series_s: bool,
+    windowed: bool,
+    preset: Preset,
+    preset_env: Vec<(String, String)>,
+    clean_mem: bool,
+    warn_hwnd: isize,
+    copy_hwnd: isize,
+    status_hwnd: isize,
+    phys_hwnd: isize,
+    gpu_hwnd: isize,
+    cpu_hwnd: isize,
+    phys_color: u32,
+    gpu_color: u32,
+    cpu_color: u32,
+}
+
+static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+
+fn st() -> MutexGuard<'static, State> {
+    STATE
+        .get_or_init(|| Mutex::new(State::probe()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+impl State {
+    fn probe() -> State {
+        let mut mem: MEMORYSTATUSEX = unsafe { zeroed() };
+        mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        let mut phys = 0u64;
+        let mut limit = 0u64;
+        let mut free = 0u64;
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+            phys = mem.ullTotalPhys;
+            limit = mem.ullTotalPageFile;
+            free = mem.ullAvailPageFile;
+        }
+        let (gpu_name, vram) = unsafe { gpu_name_from_registry() }.unwrap_or_else(|| {
+            (
+                "未检测到显示适配器（注册表里没有）".to_string(),
+                0u64,
+            )
+        });
+        let gpu_tier = classify_gpu(&gpu_name);
+        let cpu_name = unsafe { cpu_name_from_registry() }
+            .unwrap_or_else(|| "未检测到处理器（注册表里没有）".to_string());
+        let cpu_tier = classify_cpu(&cpu_name);
+        // The number of logical processors, so thread counts fit whatever machine this is.
+        let mut info: SYSTEM_INFO = unsafe { zeroed() };
+        unsafe { GetSystemInfo(&mut info) };
+        let logical = (info.dwNumberOfProcessors as usize).max(1);
+        let cpu_cores = physical_cores(logical);
+        let ram_tier = classify_ram(phys);
+        // The engine wants more than a stock 16 GB laptop's page file: under 48 GB of commit
+        // limit the 23-27 GB the title holds makes Windows thrash and the run abort with
+        // 0xc0000409 once the commit charge runs out.
+        let warn = phys <= 16 * (1u64 << 30) && limit < 48 * (1u64 << 30);
+        let cfg = load_config();
+        let preset = cfg.preset.unwrap_or(Preset::Auto);
+        let resolved = preset.resolve(ram_tier);
+        let env = preset_env(preset, ram_tier, cpu_cores, vram);
+        State {
+            hwnd: 0,
+            game_dir: find_game_dir(&cfg),
+            phys_bytes: phys,
+            commit_limit: limit,
+            commit_free: free,
+            gpu_name,
+            gpu_tier,
+            vram_bytes: vram,
+            cpu_name,
+            cpu_tier,
+            cpu_cores,
+            logical_cores: logical,
+            ram_tier,
+            warn,
+            kernel_release: !cfg.kernel_diag,
+            series_s: preset_settings(resolved, ram_tier, cpu_cores, vram).series_s,
+            windowed: cfg.windowed,
+            preset,
+            preset_env: env,
+            clean_mem: if cfg.have_clean_mem { cfg.clean_mem } else { true },
+            warn_hwnd: 0,
+            copy_hwnd: 0,
+            status_hwnd: 0,
+            phys_hwnd: 0,
+            gpu_hwnd: 0,
+            cpu_hwnd: 0,
+            phys_color: 0,
+            gpu_color: 0,
+            cpu_color: 0,
+        }
+    }
+
+    fn engine_dir(&self) -> PathBuf {
+        exe_dir().join("engine")
+    }
+
+    fn engine_exe(&self) -> PathBuf {
+        self.engine_dir().join(if self.kernel_release {
+            "victory-release.exe"
+        } else {
+            "victory-diag.exe"
+        })
+    }
+
+    fn game_exe(&self) -> PathBuf {
+        self.game_dir.join(GAME_EXE)
+    }
+
+    /// Re-derive the environment after the preset or the console changed.
+    fn refresh_env(&mut self) {
+        self.preset_env = preset_env(self.preset, self.ram_tier, self.cpu_cores, self.vram_bytes);
+    }
+}
+
+/// The line that tells the user what the chosen preset actually does on this machine.
+fn preset_summary(preset: Preset, ram_tier: Tier, cores: usize, vram: u64) -> String {
+    let resolved = preset.resolve(ram_tier);
+    let s = preset_settings(resolved, ram_tier, cores, vram);
+    format!(
+        "{} · {} · 线程 {}/{}/{} · 显存预算 {}/{} MB",
+        preset_label(resolved),
+        if s.series_s { "Series S 720p" } else { "Series X 原生" },
+        s.threads.0,
+        s.threads.1,
+        s.threads.2,
+        s.budgets.0,
+        s.budgets.1
+    )
+}
+
+/// The second line: what that preset is for, and which one `自动` landed on.
+fn preset_note(preset: Preset, ram_tier: Tier, cores: usize, logical: usize, vram: u64) -> String {
+    let resolved = preset.resolve(ram_tier);
+    let s = preset_settings(resolved, ram_tier, cores, vram);
+    format!(
+        "{} · 本机 {} 核 / {} 线程 · {} 显存{}",
+        s.note,
+        cores,
+        logical,
+        if vram == 0 {
+            "未识别".to_string()
+        } else {
+            format!("{} MB", vram / (1024 * 1024))
+        },
+        if preset == Preset::Auto {
+            " · 自动档按内存档次选择"
+        } else {
+            ""
+        }
+    )
+}
+
+/// Where this launcher remembers the user's choices. Next to the executable, so a copied folder
+/// keeps working, and small enough to read by eye.
+fn config_path() -> PathBuf {
+    exe_dir().join("ViceBox.ini")
+}
+
+#[derive(Default, Clone)]
+struct Config {
+    game_dir: Option<PathBuf>,
+    preset: Option<Preset>,
+    kernel_diag: bool,
+    windowed: bool,
+    clean_mem: bool,
+    have_clean_mem: bool,
+}
+
+fn load_config() -> Config {
+    let mut cfg = Config::default();
+    let Ok(text) = std::fs::read_to_string(config_path()) else {
+        return cfg;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+        match key.as_str() {
+            "game_dir" => {
+                if !value.is_empty() {
+                    cfg.game_dir = Some(PathBuf::from(value));
+                }
+            }
+            "preset" => {
+                cfg.preset = match value.to_ascii_lowercase().as_str() {
+                    "auto" => Some(Preset::Auto),
+                    "saver" => Some(Preset::Saver),
+                    "laptop" => Some(Preset::Laptop),
+                    "mid" => Some(Preset::Mid),
+                    "desktop" => Some(Preset::Desktop),
+                    _ => None,
+                }
+            }
+            "kernel" => cfg.kernel_diag = value.eq_ignore_ascii_case("diag"),
+            "windowed" => cfg.windowed = value == "1",
+            "clean_mem" => {
+                cfg.clean_mem = value == "1";
+                cfg.have_clean_mem = true;
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+fn save_config(s: &State) {
+    let preset = match s.preset {
+        Preset::Auto => "auto",
+        Preset::Saver => "saver",
+        Preset::Laptop => "laptop",
+        Preset::Mid => "mid",
+        Preset::Desktop => "desktop",
+    };
+    let body = format!(
+        "# ViceBox - Lightweight Launcher & 16GB Low-RAM Optimizer\n\
+         # Copyright (C) 2026 @Swimmer\n\
+         # Written by the launcher; edit by hand only while it is closed.\n\
+         game_dir={}\n\
+         preset={}\n\
+         kernel={}\n\
+         windowed={}\n\
+         clean_mem={}\n",
+        s.game_dir.display(),
+        preset,
+        if s.kernel_release { "release" } else { "diag" },
+        u8::from(s.windowed),
+        u8::from(s.clean_mem),
+    );
+    let _ = std::fs::write(config_path(), body);
+}
+
+/// An installation whose data archives add up to less than this is treated as a partial copy.
+/// The complete body measured here has 121 GB across 12 archives (levels 70.9, audio 26.6,
+/// movies 8.2); a folder holding only the executable and the small startup archives is not
+/// playable, and this launcher must not silently pick one of those.
+const COMPLETE_BODY_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
+/// How good a candidate game folder is, and how much data it carries.
+///
+/// 3 = executable plus a full set of archives; 2 = executable plus some archives; 1 = the
+/// executable alone; 0 = not a game folder. The executable on its own is not enough: an
+/// executable-only folder is a partial copy, and so is one whose archives are a fraction of the
+/// real size.
+fn game_dir_rank(dir: &Path) -> (u8, u64) {
+    if !dir.join(GAME_EXE).is_file() {
+        return (0, 0);
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (1, 0);
+    };
+    let mut archives = 0u64;
+    let mut files = 0u32;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rpf"))
+        {
+            continue;
+        }
+        files += 1;
+        archives += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+    }
+    if files == 0 {
+        (1, 0)
+    } else if archives >= COMPLETE_BODY_BYTES {
+        (3, archives)
+    } else {
+        (2, archives)
+    }
+}
+
+/// The game folder, found rather than assumed: the saved choice first, then a folder named
+/// `game` beside the launcher, then a bounded sweep of the fixed drives. Nothing about any
+/// particular machine is built in.
+fn find_game_dir(cfg: &Config) -> PathBuf {
+    if let Some(dir) = cfg.game_dir.as_ref() {
+        if game_dir_rank(dir).0 > 0 {
+            return dir.clone();
+        }
+    }
+    let beside = exe_dir().join("game");
+    if game_dir_rank(&beside).0 > 0 {
+        return beside;
+    }
+    if let Some(found) = scan_fixed_drives() {
+        return found;
+    }
+    cfg.game_dir.clone().unwrap_or_default()
+}
+
+/// Directory names that never hold a game install; skipping them keeps the sweep short.
+const SCAN_SKIP: &[&str] = &[
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "$recycle.bin",
+    "system volume information",
+    "recovery",
+    "perflogs",
+    "appdata",
+    "node_modules",
+    ".git",
+    "target",
+    "intel",
+    "amd",
+    "nvidia",
+];
+
+unsafe fn fixed_drive_roots() -> Vec<String> {
+    let mask = GetLogicalDrives();
+    let mut out = Vec::new();
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let root = format!("{}:\\", (b'A' + i as u8) as char);
+        let wide_root = wide(&root);
+        if GetDriveTypeW(pcw(&wide_root)) == DRIVE_FIXED {
+            out.push(root);
+        }
+    }
+    out
+}
+
+/// Look for the title's executable under each fixed drive, at most three levels down. Each drive
+/// gets its own budget of directories to open, and the drive Windows itself lives on is visited
+/// last: a machine with a huge system drive must not stop the other drives from being searched.
+/// The walk counts directories rather than entries, so a folder full of files cannot eat it.
+fn scan_fixed_drives() -> Option<PathBuf> {
+    let mut roots = unsafe { fixed_drive_roots() };
+    let system_drive = std::env::var("SystemDrive").unwrap_or_default().to_ascii_uppercase();
+    roots.sort_by_key(|root| root.to_ascii_uppercase().starts_with(&system_drive));
+    let mut fallback: Option<(u64, PathBuf)> = None;
+    for root in roots {
+        let mut budget = 4000usize;
+        if let Some(found) = scan_dir(Path::new(&root), 3, &mut budget, &mut fallback) {
+            return Some(found);
+        }
+    }
+    fallback.map(|(_, path)| path)
+}
+
+/// Returns a complete folder as soon as one is seen; anything less is remembered in `fallback`
+/// (the largest data set wins) and the walk carries on.
+fn scan_dir(
+    dir: &Path,
+    depth: usize,
+    budget: &mut usize,
+    fallback: &mut Option<(u64, PathBuf)>,
+) -> Option<PathBuf> {
+    if depth == 0 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        if *budget == 0 {
+            return None;
+        }
+        let Ok(kind) = entry.file_type() else { continue };
+        if !kind.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if SCAN_SKIP.contains(&name.as_str()) || name.starts_with('.') {
+            continue;
+        }
+        let (score, archives) = game_dir_rank(&path);
+        if score == 3 {
+            // A complete installation ends the search.
+            return Some(path);
+        }
+        if score > 0 && fallback.as_ref().is_none_or(|(best, _)| archives > *best) {
+            *fallback = Some((archives, path.clone()));
+        }
+        subdirs.push(path);
+    }
+    for sub in subdirs {
+        if let Some(found) = scan_dir(&sub, depth - 1, budget, fallback) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- status line
+
+fn set_status(msg: &str, error: bool) {
+    // Take the handle and let the lock go before touching the control: SetWindowTextW sends
+    // WM_CTLCOLORSTATIC back to this window, whose handler takes the same lock.
+    let hwnd = {
+        let s = st();
+        s.status_hwnd
+    };
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let text = if error {
+            format!("[!] {msg}")
+        } else {
+            format!("[ ] {msg}")
+        };
+        set_text(hwnd as HWND, &text);
+        let dc = GetDC(hwnd as HWND);
+        if !dc.is_null() {
+            SetTextColor(dc, if error { 0x0000_00C8 } else { 0x0010_1010 });
+            ReleaseDC(hwnd as HWND, dc);
+        }
+        InvalidateRect(hwnd as HWND, std::ptr::null(), 1);
+    }
+}
+
+// ---------------------------------------------------------------- victory.toml
+
+fn write_toml(game_dir: &Path) -> std::io::Result<PathBuf> {
+    let engine = st().engine_dir();
+    std::fs::create_dir_all(&engine)?;
+    let path = engine.join("victory.toml");
+    let dir = game_dir.display().to_string().replace('\\', r"\\").replace('\'', r"\'");
+    let body = format!(
+        "# Written by ViceBox. Every path must live outside the engine folder.\n\
+         [paths]\n\
+         game_dir = '{dir}'\n\
+         test_titles = []\n"
+    );
+    std::fs::write(&path, body)?;
+    Ok(path)
+}
+
+// ---------------------------------------------------------------- launch
+
+unsafe fn clear_env(name: &str) {
+    let n = wide(name);
+    SetEnvironmentVariableW(pcw(&n), std::ptr::null());
+}
+
+unsafe fn set_env(name: &str, value: Option<&str>) {
+    let n = wide(name);
+    match value {
+        Some(v) => {
+            let val = wide(v);
+            SetEnvironmentVariableW(pcw(&n), pcw(&val));
+        }
+        None => {
+            SetEnvironmentVariableW(pcw(&n), std::ptr::null());
+        }
+    }
+}
+
+/// One EmptyWorkingSet pass over every process we may touch; the game is started afterwards and
+/// never touched again.
+unsafe fn sweep_idle_memory() -> (u32, u32) {
+    let mut pids = vec![0u32; 2048];
+    let mut needed = 0u32;
+    if EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut needed) == 0 {
+        return (0, 0);
+    }
+    let count = needed as usize / 4;
+    let me = std::process::id();
+    let (mut done, mut bytes_saved) = (0u32, 0u32);
+    for &pid in &pids[..count.min(pids.len())] {
+        if pid == 0 || pid == 4 || pid == me {
+            continue;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid);
+        if handle.is_null() {
+            continue;
+        }
+        if EmptyWorkingSet(handle) != 0 {
+            done += 1;
+            bytes_saved += 1;
+        }
+        CloseHandle(handle);
+    }
+    (done, bytes_saved)
+}
+
+struct ProcessResult {
+    pid: u32,
+}
+
+unsafe fn spawn(engine: &Path, args: &str, console: bool) -> std::io::Result<ProcessResult> {
+    let command = format!("\"{}\" {}", engine.display(), args);
+    let mut cmd_utf16: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+    let app = wide(&engine.display().to_string());
+    let cwd = engine
+        .parent()
+        .map(|p| wide(&p.display().to_string()))
+        .unwrap_or_else(|| wide("."));
+    let mut si: STARTUPINFOW = zeroed();
+    si.cb = size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = zeroed();
+    let flags = if console { CREATE_NEW_CONSOLE } else { 0 };
+    let ok = CreateProcessW(
+        pcw(&app),
+        cmd_utf16.as_mut_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        1,
+        flags,
+        std::ptr::null(),
+        pcw(&cwd),
+        &si,
+        &mut pi,
+    );
+    if ok == 0 {
+        return Err(std::io::Error::from_raw_os_error(GetLastError() as i32));
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    Ok(ProcessResult { pid: pi.dwProcessId })
+}
+
+fn apply_environment(env: &[(String, String)], windowed: bool, game_dir: &Path) {
+    unsafe {
+        // Clear everything this launcher may have set before, so switching presets never merges
+        // two of them.
+        for name in MANAGED_ENV {
+            clear_env(name);
+        }
+        for (key, value) in env {
+            set_env(key, Some(value));
+        }
+        if !windowed {
+            set_env("VICTORY_FULLSCREEN", Some("1"));
+        }
+        // No VICTORY_PANEL: the numbers overlay is a diagnostics panel over the picture, and this
+        // launcher is for playing. Give play.ps1 -Panel to get it back.
+        // Series S renders at 1280x720 and hands the upscale to AMD's FSR, which needs AMD's
+        // signed DLLs: ffx\ beside the executable.
+        let ffx = exe_dir().join("ffx");
+        if ffx.is_dir() {
+            set_env("VICTORY_FFX_DIR", Some(&ffx.display().to_string()));
+        }
+        set_env("VICTORY_GAME_DIR", Some(&game_dir.display().to_string()));
+    }
+}
+
+fn launch_game() {
+    // Snapshot, then let the lock go: set_status below takes it again.
+    let (engine, game_exe, game_dir, kernel_release, series_s, clean_mem, windowed, env, preset) = {
+        let s = st();
+        (
+            s.engine_exe(),
+            s.game_exe(),
+            s.game_dir.clone(),
+            s.kernel_release,
+            s.series_s,
+            s.clean_mem,
+            s.windowed,
+            s.preset_env.clone(),
+            s.preset,
+        )
+    };
+    if !engine.is_file() {
+        set_status(&format!("缺少内核：{}", engine.display()), true);
+        return;
+    }
+    if !game_exe.is_file() {
+        set_status("还没设置游戏目录：请按「浏览…」选一个含 game_scarlett_master.exe 的文件夹", true);
+        return;
+    }
+    if game_dir_rank(&game_dir).0 < 3 {
+        set_status("这个游戏目录的 .rpf 数据不完整（残缺副本），启动会失败", true);
+        return;
+    }
+    if let Err(e) = write_toml(&game_dir) {
+        set_status(&format!("写 victory.toml 失败：{e}"), true);
+        return;
+    }
+    apply_environment(&env, windowed, &game_dir);
+    let cleaned = if clean_mem {
+        unsafe { sweep_idle_memory() }.0
+    } else {
+        0
+    };
+    let args = format!(
+        "run \"{}\" --console {} --execute",
+        game_exe.display(),
+        if series_s { "series-s" } else { "series-x" }
+    );
+    match unsafe { spawn(&engine, &args, true) } {
+        Ok(p) => set_status(
+            &format!(
+                "已启动 {}（pid {}）· {} · {} 档 · 已清理 {} 个进程的常驻集",
+                if kernel_release { "release 内核" } else { "diag 内核" },
+                p.pid,
+                if series_s { "Series S" } else { "Series X" },
+                preset_label(preset),
+                cleaned
+            ),
+            false,
+        ),
+        Err(e) => set_status(&format!("启动失败：{e}"), true),
+    }
+}
+
+fn preset_label(preset: Preset) -> &'static str {
+    match preset {
+        Preset::Auto => "自动",
+        Preset::Saver => "最低配",
+        Preset::Laptop => "笔记本",
+        Preset::Mid => "中配",
+        Preset::Desktop => "高配",
+    }
+}
+
+fn run_tool(args: &str, label: &str) {
+    let (engine, game_exe, game_dir, env, windowed) = {
+        let s = st();
+        (
+            s.engine_exe(),
+            s.game_exe(),
+            s.game_dir.clone(),
+            s.preset_env.clone(),
+            s.windowed,
+        )
+    };
+    if !engine.is_file() {
+        set_status(&format!("缺少内核：{}", engine.display()), true);
+        return;
+    }
+    if !game_exe.is_file() {
+        set_status("先设置游戏目录（含 game_scarlett_master.exe）", true);
+        return;
+    }
+    if let Err(e) = write_toml(&game_dir) {
+        set_status(&format!("写 victory.toml 失败：{e}"), true);
+        return;
+    }
+    apply_environment(&env, windowed, &game_dir);
+    match unsafe { spawn(&engine, args, true) } {
+        Ok(p) => set_status(&format!("{label} 已开始（pid {}），进度见新开的控制台窗口", p.pid), false),
+        Err(e) => set_status(&format!("{label} 启动失败：{e}"), true),
+    }
+}
+
+fn backup_saves() -> std::io::Result<(usize, u64)> {
+    let src = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("victory")
+        .join("data");
+    if !src.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "没有找到 %LOCALAPPDATA%\\victory\\data",
+        ));
+    }
+    let stamp = {
+        let mut t: SYSTEMTIME = unsafe { zeroed() };
+        unsafe { GetLocalTime(&mut t) };
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        )
+    };
+    let base = std::env::current_exe()?;
+    let dest = base
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("saves-backup")
+        .join(stamp);
+    let (mut files, mut bytes) = (0usize, 0u64);
+    copy_tree(&src, &dest, &mut files, &mut bytes)?;
+    Ok((files, bytes))
+}
+
+fn copy_tree(src: &Path, dest: &Path, files: &mut usize, bytes: &mut u64) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let target = dest.join(entry.file_name());
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            copy_tree(&path, &target, files, bytes)?;
+        } else if meta.is_file() {
+            std::fs::copy(&path, &target)?;
+            *files += 1;
+            *bytes += meta.len();
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- controls
+
+unsafe fn control(
+    parent: HWND,
+    class: &str,
+    text: &str,
+    style: u32,
+    ex_style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: usize,
+) -> HWND {
+    let cls = wide(class);
+    let txt = wide(text);
+    let hwnd = CreateWindowExW(
+        ex_style,
+        pcw(&cls),
+        pcw(&txt),
+        WS_CHILD | WS_VISIBLE | style,
+        x,
+        y,
+        w,
+        h,
+        parent,
+        id as *mut c_void,
+        GetModuleHandleW(std::ptr::null()),
+        std::ptr::null(),
+    );
+    let font = gui_font();
+    SendMessageW(hwnd, WM_SETFONT, font, 1);
+    hwnd
+}
+
+unsafe fn build_controls(hwnd: HWND) {
+    // Read what the window shows, then let the lock go: set_status takes it again and a
+    // std::sync::Mutex is not re-entrant.
+    let (
+        phys,
+        limit,
+        commit_free,
+        gpu,
+        gpu_tier,
+        cpu,
+        cpu_tier,
+        ram_tier,
+        warn,
+        dir,
+        vram,
+        cpu_cores,
+        logical_cores,
+        preset,
+        kernel_release,
+        series_s,
+        windowed,
+        clean_mem,
+    ) = {
+        let s = st();
+        (
+            s.phys_bytes,
+            s.commit_limit,
+            s.commit_free,
+            s.gpu_name.clone(),
+            s.gpu_tier,
+            s.cpu_name.clone(),
+            s.cpu_tier,
+            s.ram_tier,
+            s.warn,
+            s.game_dir.display().to_string(),
+            s.vram_bytes,
+            s.cpu_cores,
+            s.logical_cores,
+            s.preset,
+            s.kernel_release,
+            s.series_s,
+            s.windowed,
+            s.clean_mem,
+        )
+    };
+    // The game folder is searched for, never assumed; say so when it is still empty.
+    let dir_text = if dir.is_empty() {
+        "(未找到，请按「浏览…」选择)".to_string()
+    } else {
+        dir.clone()
+    };
+
+    // --- hardware self-check ------------------------------------------------
+    control(hwnd, "BUTTON", "硬件自检（内存 / 显卡 / 处理器）", BS_GROUPBOX as u32, 0, 8, 8, 632, 116, 0);
+    let phys_line = control(
+        hwnd,
+        "STATIC",
+        &format!("物理内存： {} 【{}】", fmt_gib(phys), ram_tier.label()),
+        0,
+        0,
+        20,
+        26,
+        430,
+        15,
+        ID_T_PHYS,
+    );
+    control(
+        hwnd,
+        "STATIC",
+        &format!("提交上限： {}   可用： {}", fmt_gib(limit), fmt_gib(commit_free)),
+        0,
+        0,
+        20,
+        43,
+        380,
+        15,
+        ID_T_COMMIT,
+    );
+    let gpu_line = control(
+        hwnd,
+        "STATIC",
+        &format!("显卡： {} 【{}】", gpu, gpu_tier.label()),
+        0,
+        0,
+        20,
+        60,
+        590,
+        15,
+        ID_T_GPU,
+    );
+    let cpu_line = control(
+        hwnd,
+        "STATIC",
+        &format!("处理器： {} 【{}】", cpu, cpu_tier.label()),
+        0,
+        0,
+        20,
+        77,
+        590,
+        15,
+        ID_T_CPU,
+    );
+    {
+        let mut s = st();
+        s.phys_hwnd = phys_line as isize;
+        s.gpu_hwnd = gpu_line as isize;
+        s.cpu_hwnd = cpu_line as isize;
+        s.phys_color = ram_tier.color();
+        s.gpu_color = gpu_tier.color();
+        s.cpu_color = cpu_tier.color();
+    }
+    control(hwnd, "BUTTON", "打开虚拟内存设置", BS_OWNERDRAW as u32, 0, 500, 24, 126, 26, ID_FIX_PAGEFILE);
+    let warn_text = if warn {
+        "※ 提交上限不足 48 GB：游戏内存峰值 23–27 GB 会撞上限，请按右侧按钮把页文件调大"
+    } else {
+        "※ 提交上限充足（≥48 GB）：游戏内存峰值约 23–27 GB"
+    };
+    let warn_hwnd = control(hwnd, "STATIC", warn_text, 0, 0, 20, 94, 600, 15, ID_T_WARN);
+    st().warn_hwnd = warn_hwnd as isize;
+
+    // --- game folder and kernel --------------------------------------------
+    control(hwnd, "BUTTON", "游戏目录与内核", BS_GROUPBOX as u32, 0, 8, 120, 632, 160, 0);
+    control(hwnd, "STATIC", "游戏目录：", 0, 0, 20, 144, 70, 16, 0);
+    control(
+        hwnd,
+        "EDIT",
+        &dir_text,
+        ES_AUTOHSCROLL as u32 | ES_READONLY as u32,
+        WS_EX_CLIENTEDGE,
+        92,
+        140,
+        430,
+        22,
+        ID_GAME_EDIT,
+    );
+    control(hwnd, "BUTTON", "浏览…", BS_OWNERDRAW as u32, 0, 530, 139, 96, 24, ID_BROWSE);
+
+    control(hwnd, "BUTTON", "内核", BS_GROUPBOX as u32, 0, 20, 172, 296, 96, 0);
+    control(
+        hwnd,
+        "BUTTON",
+        "Release 省内存内核",
+        BS_AUTORADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP,
+        0,
+        34,
+        192,
+        250,
+        18,
+        ID_KERNEL_RELEASE,
+    );
+    control(hwnd, "BUTTON", "Diag 诊断内核", BS_AUTORADIOBUTTON as u32, 0, 34, 214, 250, 18, ID_KERNEL_DIAG);
+    control(hwnd, "BUTTON", "主机档", BS_GROUPBOX as u32, 0, 326, 172, 302, 96, 0);
+    control(
+        hwnd,
+        "BUTTON",
+        "Series S（720p，推荐）",
+        BS_AUTORADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP,
+        0,
+        340,
+        192,
+        270,
+        18,
+        ID_SERIES_S,
+    );
+    control(hwnd, "BUTTON", "Series X（原生分辨率）", BS_AUTORADIOBUTTON as u32, 0, 340, 214, 270, 18, ID_SERIES_X);
+    control(
+        hwnd,
+        "BUTTON",
+        "窗口模式（-Windowed，默认全屏）",
+        BS_AUTOCHECKBOX as u32 | WS_GROUP | WS_TABSTOP,
+        0,
+        20,
+        256,
+        260,
+        18,
+        ID_WINDOWED,
+    );
+
+    // --- the performance preset ---------------------------------------------
+    control(hwnd, "BUTTON", "性能预设（按本机自检结果推导参数）", BS_GROUPBOX as u32, 0, 8, 288, 632, 126, 0);
+    control(hwnd, "STATIC", "预设档位：", 0, 0, 20, 308, 66, 16, 0);
+    let combo = CreateWindowExW(
+        0,
+        pcw(&wide("COMBOBOX")),
+        std::ptr::null(),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_VSCROLL
+            | CBS_DROPDOWNLIST as u32,
+        90,
+        305,
+        340,
+        200,
+        hwnd,
+        ID_PRESET as *mut c_void,
+        GetModuleHandleW(std::ptr::null()),
+        std::ptr::null(),
+    );
+    SendMessageW(combo, WM_SETFONT, gui_font(), 1);
+    for preset in Preset::ALL {
+        let item = wide(preset.label());
+        SendMessageW(combo, CB_ADDSTRING as u32, 0, item.as_ptr() as isize);
+    }
+    SendMessageW(combo, CB_SETCURSEL as u32, preset.id() as usize, 0);
+    let preset_line = control(
+        hwnd,
+        "STATIC",
+        &preset_summary(preset, ram_tier, cpu_cores, vram),
+        0,
+        0,
+        20,
+        336,
+        610,
+        15,
+        ID_T_PRESET,
+    );
+    control(
+        hwnd,
+        "STATIC",
+        &preset_note(preset, ram_tier, cpu_cores, logical_cores, vram),
+        0,
+        0,
+        20,
+        354,
+        610,
+        14,
+        ID_T_NOTE,
+    );
+    control(
+        hwnd,
+        "BUTTON",
+        "启动前清理后台闲置内存（EmptyWorkingSet，仅一次）",
+        BS_AUTOCHECKBOX as u32 | WS_GROUP | WS_TABSTOP,
+        0,
+        20,
+        376,
+        460,
+        18,
+        ID_CLEAN_MEM,
+    );
+
+    // --- actions ------------------------------------------------------------
+    control(hwnd, "BUTTON", "启动游戏", BS_OWNERDRAW as u32 | BS_DEFPUSHBUTTON as u32, 0, 8, 418, 120, 28, ID_LAUNCH);
+    control(hwnd, "BUTTON", "管线预热 warm --used", BS_OWNERDRAW as u32, 0, 134, 418, 150, 28, ID_WARM);
+    control(hwnd, "BUTTON", "全量扫描 shaders", BS_OWNERDRAW as u32, 0, 290, 418, 132, 28, ID_SHADERS);
+    control(hwnd, "BUTTON", "备份存档", BS_OWNERDRAW as u32, 0, 428, 418, 100, 28, ID_BACKUP);
+    control(hwnd, "BUTTON", "打开引擎目录", BS_OWNERDRAW as u32, 0, 534, 418, 106, 28, ID_OPEN_ENGINE);
+
+    // --- status bar ---------------------------------------------------------
+    let status = control(
+        hwnd,
+        "STATIC",
+        "[ ] 就绪 · 设置游戏目录后按「启动游戏」",
+        SS_LEFT as u32,
+        WS_EX_CLIENTEDGE,
+        8,
+        454,
+        632,
+        24,
+        ID_STATUS,
+    );
+    st().status_hwnd = status as isize;
+
+    // --- the author's mark, in the window itself ----------------------------
+    control(hwnd, "STATIC", FOOTER_PRODUCT, SS_LEFT as u32, 0, 20, 484, 620, 14, 0);
+    let copy_line = control(
+        hwnd,
+        "STATIC",
+        FOOTER_LICENSE,
+        SS_LEFT as u32,
+        0,
+        20,
+        498,
+        620,
+        14,
+        ID_T_COPY,
+    );
+    st().copy_hwnd = copy_line as isize;
+
+    // Set the initial states.
+    SendMessageW(
+        GetDlgItem(
+            hwnd,
+            if kernel_release {
+                ID_KERNEL_RELEASE as i32
+            } else {
+                ID_KERNEL_DIAG as i32
+            },
+        ),
+        BM_SETCHECK as u32,
+        BST_CHECKED,
+        0,
+    );
+    SendMessageW(
+        GetDlgItem(hwnd, if series_s { ID_SERIES_S as i32 } else { ID_SERIES_X as i32 }),
+        BM_SETCHECK as u32,
+        BST_CHECKED,
+        0,
+    );
+    SendMessageW(
+        GetDlgItem(hwnd, ID_WINDOWED as i32),
+        BM_SETCHECK as u32,
+        if windowed { BST_CHECKED } else { 0 },
+        0,
+    );
+    SendMessageW(
+        GetDlgItem(hwnd, ID_CLEAN_MEM as i32),
+        BM_SETCHECK as u32,
+        if clean_mem { BST_CHECKED } else { 0 },
+        0,
+    );
+    let _ = preset_line;
+
+    if warn {
+        set_status("警告：提交上限 < 48 GB，先按「打开虚拟内存设置」把页文件调大再启动", true);
+    } else {
+        set_status(
+            &format!(
+                "自检完成：内存 {} · 显卡 {} · 处理器 {} · 提交上限 {}",
+                ram_tier.label(),
+                gpu_tier.label(),
+                cpu_tier.label(),
+                fmt_gib(limit)
+            ),
+            false,
+        );
+    }
+}
+
+/// Draws a push button the way Windows 95 did: the 1995 grey face (Windows 11 would paint the
+/// button 240,240,240, which is nothing like the 192 background it sits on), a raised two-pixel
+/// border, sunken while held, and the label centred.
+unsafe fn draw_button(dis: &DRAWITEMSTRUCT) {
+    let dc = dis.hDC;
+    let mut rect = dis.rcItem;
+    let pressed = dis.itemState & ODS_SELECTED != 0;
+    let disabled = dis.itemState & ODS_DISABLED != 0;
+
+    FillRect(dc, &rect, face_brush() as _);
+    DrawEdge(
+        dc,
+        &mut rect,
+        if pressed { EDGE_SUNKEN } else { EDGE_RAISED },
+        BF_RECT | BF_ADJUST,
+    );
+
+    let mut label = get_text(dis.hwndItem);
+    if label.is_empty() {
+        return;
+    }
+    let mut units: Vec<u16> = label.encode_utf16().collect();
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, if disabled { 0x0080_8080 } else { 0x0000_0000 });
+    if pressed {
+        // The label moves with the button, as it always has.
+        rect.left += 1;
+        rect.top += 1;
+    }
+    DrawTextW(
+        dc,
+        units.as_mut_ptr(),
+        units.len() as i32,
+        &mut rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    label.clear();
+}
+
+unsafe fn browse_folder(hwnd: HWND) -> Option<PathBuf> {
+    // COM is initialized here, on first use, not at startup: the shell dialogs are the only
+    // thing in this program that needs it, and loading the COM runtime costs resident memory.
+    static COM: OnceLock<()> = OnceLock::new();
+    COM.get_or_init(|| unsafe {
+        let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+    });
+    let mut display = [0u16; 260];
+    let title = wide("选择游戏目录（含 game_scarlett_master.exe）");
+    let mut bi: BROWSEINFOW = zeroed();
+    bi.hwndOwner = hwnd;
+    bi.pszDisplayName = display.as_mut_ptr();
+    bi.lpszTitle = pcw(&title);
+    bi.ulFlags = BIF_RETURNONLYFSDIRS;
+    let pidl = SHBrowseForFolderW(&bi);
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path = [0u16; 260];
+    let ok = SHGetPathFromIDListW(pidl as *const _, path.as_mut_ptr());
+    co_task_mem_free(pidl as *mut c_void);
+    if ok == 0 {
+        return None;
+    }
+    Some(PathBuf::from(text_of(&path)))
+}
+
+// SHBrowseForFolderW hands back an ITEMIDLIST allocated with the shell's allocator.
+unsafe fn co_task_mem_free(p: *mut c_void) {
+    let ole = wide("ole32.dll");
+    let m = LoadLibraryW(pcw(&ole));
+    if m.is_null() {
+        return;
+    }
+    if let Some(f) = GetProcAddress(m, c"CoTaskMemFree".as_ptr() as *const u8) {
+        let free: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(f);
+        free(p);
+    }
+    FreeLibrary(m);
+}
+
+// ---------------------------------------------------------------- window procedure
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => 0,
+        WM_CTLCOLORSTATIC => {
+            let dc = w as HDC;
+            SetBkMode(dc, TRANSPARENT as i32);
+            let s = st();
+            if l as isize == s.phys_hwnd {
+                SetTextColor(dc, s.phys_color);
+            } else if l as isize == s.gpu_hwnd {
+                SetTextColor(dc, s.gpu_color);
+            } else if l as isize == s.cpu_hwnd {
+                SetTextColor(dc, s.cpu_color);
+            } else if l as isize == s.warn_hwnd && s.warn {
+                SetTextColor(dc, 0x0000_00C8); // red
+            } else if l as isize == s.status_hwnd {
+                SetTextColor(dc, 0x0030_3030);
+            } else if l as isize == s.copy_hwnd {
+                SetTextColor(dc, 0x0050_5050); // the author's line, a little quieter
+            } else {
+                SetTextColor(dc, 0x0000_0000);
+            }
+            drop(s);
+            face_brush() as LRESULT
+        }
+        WM_DRAWITEM => {
+            let dis = &*(l as *const DRAWITEMSTRUCT);
+            draw_button(dis);
+            1
+        }
+        WM_CTLCOLORBTN => face_brush() as LRESULT,
+        WM_COMMAND => {
+            let id = (w & 0xFFFF) as usize;
+            match id {
+                ID_BROWSE => {
+                    if let Some(dir) = browse_folder(hwnd) {
+                        let (text, score) = {
+                            let mut s = st();
+                            s.game_dir = dir;
+                            let score = game_dir_rank(&s.game_dir).0;
+                            save_config(&s);
+                            (s.game_dir.display().to_string(), score)
+                        };
+                        set_text(GetDlgItem(hwnd, ID_GAME_EDIT as i32), &text);
+                        match score {
+                            3 => {
+                                let _ = write_toml(Path::new(&text));
+                                set_status("游戏目录已记住（ViceBox.ini），victory.toml 已更新", false);
+                            }
+                            2 => set_status(
+                                "这个目录有 game_scarlett_master.exe，但 .rpf 数据量偏小，可能是残缺副本",
+                                true,
+                            ),
+                            1 => set_status(
+                                "这个目录只有 game_scarlett_master.exe，没有任何 .rpf 数据文件",
+                                true,
+                            ),
+                            _ => set_status("这个目录里没有 game_scarlett_master.exe，换一个试试", true),
+                        }
+                    }
+                }
+                ID_FIX_PAGEFILE => {
+                    let mut si: STARTUPINFOW = zeroed();
+                    si.cb = size_of::<STARTUPINFOW>() as u32;
+                    let mut pi: PROCESS_INFORMATION = zeroed();
+                    let mut cmd: Vec<u16> = "control.exe sysdm.cpl,,3"
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let ok = CreateProcessW(
+                        std::ptr::null(),
+                        cmd.as_mut_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        &si,
+                        &mut pi,
+                    );
+                    if ok != 0 {
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                        set_status("已打开「系统属性 → 高级 → 性能 → 虚拟内存」", false);
+                    } else {
+                        set_status("打不开 sysdm.cpl", true);
+                    }
+                }
+                ID_KERNEL_RELEASE | ID_KERNEL_DIAG => {
+                    {
+                        let mut s = st();
+                        s.kernel_release = id == ID_KERNEL_RELEASE;
+                        save_config(&s);
+                    }
+                    set_status(
+                        if id == ID_KERNEL_RELEASE { "内核：release（省内存）" } else { "内核：diag（详细日志）" },
+                        false,
+                    );
+                }
+                ID_SERIES_S | ID_SERIES_X => {
+                    {
+                        let mut s = st();
+                        s.series_s = id == ID_SERIES_S;
+                        save_config(&s);
+                    }
+                    set_status(
+                        if id == ID_SERIES_S { "主机档：Series S（720p）" } else { "主机档：Series X（原生分辨率，更吃显存）" },
+                        false,
+                    );
+                }
+                ID_WINDOWED => {
+                    {
+                        let checked = SendMessageW(GetDlgItem(hwnd, ID_WINDOWED as i32), BM_GETCHECK as u32, 0, 0) as usize;
+                        let mut s = st();
+                        s.windowed = checked == BST_CHECKED as usize;
+                        save_config(&s);
+                    }
+                }
+                ID_PRESET => {
+                    let code = ((w >> 16) & 0xFFFF) as u32;
+                    if code == CBN_SELCHANGE {
+                        let combo = GetDlgItem(hwnd, ID_PRESET as i32);
+                        let sel = SendMessageW(combo, CB_GETCURSEL as u32, 0, 0);
+                        if sel >= 0 {
+                            let preset = Preset::from_id(sel as usize);
+                            let (ram_tier, cores, logical, vram) = {
+                                let s = st();
+                                (s.ram_tier, s.cpu_cores, s.logical_cores, s.vram_bytes)
+                            };
+                            let settings = preset_settings(preset, ram_tier, cores, vram);
+                            {
+                                let mut s = st();
+                                s.preset = preset;
+                                // A preset carries its console with it; the radios can still
+                                // override it afterwards.
+                                s.series_s = settings.series_s;
+                                s.refresh_env();
+                                save_config(&s);
+                            }
+                            SendMessageW(
+                                GetDlgItem(
+                                    hwnd,
+                                    if settings.series_s { ID_SERIES_S as i32 } else { ID_SERIES_X as i32 },
+                                ),
+                                BM_SETCHECK as u32,
+                                BST_CHECKED,
+                                0,
+                            );
+                            set_text(
+                                GetDlgItem(hwnd, ID_T_PRESET as i32),
+                                &preset_summary(preset, ram_tier, cores, vram),
+                            );
+                            set_text(
+                                GetDlgItem(hwnd, ID_T_NOTE as i32),
+                                &preset_note(preset, ram_tier, cores, logical, vram),
+                            );
+                            set_status(
+                                &format!(
+                                    "预设已切换：{}（线程 {}/{}/{} · 显存预算 {}/{} MB）",
+                                    preset_label(preset.resolve(ram_tier)),
+                                    settings.threads.0,
+                                    settings.threads.1,
+                                    settings.threads.2,
+                                    settings.budgets.0,
+                                    settings.budgets.1
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                }
+                ID_CLEAN_MEM => {
+                    let checked = SendMessageW(GetDlgItem(hwnd, ID_CLEAN_MEM as i32), BM_GETCHECK as u32, 0, 0) as usize;
+                    let mut s = st();
+                    s.clean_mem = checked == BST_CHECKED as usize;
+                    save_config(&s);
+                }
+                ID_LAUNCH => launch_game(),
+                ID_WARM => run_tool("warm --used", "管线预热"),
+                ID_SHADERS => run_tool("shaders", "全量扫描"),
+                ID_BACKUP => match backup_saves() {
+                    Ok((files, bytes)) => set_status(
+                        &format!("存档已备份：{files} 个文件，{:.1} MB，见 saves-backup\\", bytes as f64 / 1048576.0),
+                        false,
+                    ),
+                    Err(e) => set_status(&format!("备份失败：{e}"), true),
+                },
+                ID_OPEN_ENGINE => {
+                    let engine = st().engine_dir();
+                    let _ = std::fs::create_dir_all(&engine);
+                    let mut cmd: Vec<u16> = format!("explorer.exe \"{}\"", engine.display())
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let mut si: STARTUPINFOW = zeroed();
+                    si.cb = size_of::<STARTUPINFOW>() as u32;
+                    let mut pi: PROCESS_INFORMATION = zeroed();
+                    if CreateProcessW(
+                        std::ptr::null(),
+                        cmd.as_mut_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        &si,
+                        &mut pi,
+                    ) != 0
+                    {
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_TIMER => {
+            if w == 1 {
+                EmptyWorkingSet(GetCurrentProcess());
+                KillTimer(hwnd, 1);
+            }
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            // A full-screen game changed the mode; put the launcher back where it belongs.
+            if let Some(&(w, h)) = DESIRED_SIZE.get() {
+                let sw = GetSystemMetrics(SM_CXSCREEN);
+                let sh = GetSystemMetrics(SM_CYSCREEN);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    (sw - w) / 2,
+                    (sh - h) / 2,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+// ---------------------------------------------------------------- entry point
+
+fn main() {
+    unsafe {
+        // COM is initialized on first use (see browse_folder), not here.
+        // Probe once, before the window exists.
+        {
+            let _probe = st();
+        }
+        // victory.toml is written next to the engine at startup too, so the maintenance commands
+        // (shaders / warm) work the first time without pressing anything.
+        {
+            let dir = st().game_dir.clone();
+            if dir.join("game_scarlett_master.exe").is_file() {
+                let _ = write_toml(&dir);
+            }
+        }
+        let class_name = wide("ViceBoxWindow");
+        let instance = GetModuleHandleW(std::ptr::null());
+        let mut wc: WNDCLASSW = zeroed();
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = instance;
+        wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+        wc.hbrBackground = face_brush() as _;
+        wc.lpszClassName = pcw(&class_name);
+        if RegisterClassW(&wc) == 0 {
+            return;
+        }
+
+        let mut rect = RECT { left: 0, top: 0, right: CLIENT_W, bottom: CLIENT_H };
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        AdjustWindowRectEx(&mut rect, style, 0, 0);
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let _ = DESIRED_SIZE.set((w, h));
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        let title = wide(TITLE);
+        let hwnd = CreateWindowExW(
+            0,
+            pcw(&class_name),
+            pcw(&title),
+            style,
+            (screen_w - w) / 2,
+            (screen_h - h) / 2,
+            w,
+            h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        st().hwnd = hwnd as isize;
+        build_controls(hwnd);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        // The probe and the controls are done; give the pages they touched back to the system.
+        // This program is idle until a button is pressed, so this costs nothing and keeps the
+        // resident footprint to its own few hundred kilobytes.
+        EmptyWorkingSet(GetCurrentProcess());
+        // ...and once more once the first paint has happened: drawing puts the control code back
+        // in the working set, and the registry read pulls advapi32 in with it.
+        SetTimer(hwnd, 1, 2500, None);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows of the GPU table, spelled as Windows reports them in the registry.
+    #[test]
+    fn gpu_tiers_follow_the_table() {
+        let cases = [
+            ("NVIDIA GeForce RTX 4090", Tier::Enough),
+            ("NVIDIA GeForce RTX 4080 Laptop GPU", Tier::Enough),
+            ("NVIDIA GeForce RTX 5080", Tier::Enough),
+            ("NVIDIA GeForce RTX 4070", Tier::LooksEnough),
+            ("NVIDIA GeForce RTX 4060 Laptop GPU", Tier::LooksEnough),
+            ("NVIDIA GeForce RTX 5070 Ti", Tier::LooksEnough),
+            ("NVIDIA GeForce RTX 3080", Tier::LooksEnough),
+            ("NVIDIA GeForce RTX 3060", Tier::Barely),
+            ("NVIDIA GeForce RTX 3060 Laptop GPU", Tier::Barely),
+            ("NVIDIA GeForce RTX 2080", Tier::Barely),
+            ("NVIDIA GeForce GTX 1660 SUPER", Tier::Cannot),
+            ("NVIDIA GeForce MX150", Tier::Cannot),
+            ("AMD Radeon RX 7900 XTX", Tier::Enough),
+            ("AMD Radeon RX 7800 XT", Tier::Enough),
+            ("AMD Radeon RX 7600M XT", Tier::Enough),
+            ("AMD Radeon RX 6700 XT", Tier::LooksEnough),
+            ("AMD Radeon RX 7600", Tier::LooksEnough),
+            ("AMD Radeon RX 6600 XT", Tier::Barely),
+            ("AMD Radeon RX 580", Tier::Cannot),
+            ("AMD Radeon Vega 8 Graphics", Tier::Cannot),
+            ("Intel(R) Arc(TM) A770 Graphics", Tier::Enough),
+            ("Intel(R) Arc(TM) B580 Graphics", Tier::Enough),
+            ("Intel(R) Arc(TM) A750 Graphics", Tier::LooksEnough),
+            ("Intel(R) Arc(TM) A380 Graphics", Tier::Barely),
+            ("Intel(R) UHD Graphics", Tier::Cannot),
+        ];
+        for (name, want) in cases {
+            assert_eq!(classify_gpu(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn cpu_tiers_follow_the_table() {
+        let cases = [
+            ("13th Gen Intel(R) Core(TM) i9-13950HX", Tier::Enough),
+            ("Intel(R) Core(TM) i9-14900HX", Tier::Enough),
+            ("Intel(R) Core(TM) Ultra 7 155H", Tier::Enough),
+            ("Intel(R) Core(TM) Ultra 9 185H", Tier::Enough),
+            ("Intel(R) Core(TM) i5-13600K", Tier::Enough),
+            ("Intel(R) Core(TM) i7-13700K", Tier::Enough),
+            ("Intel(R) Core(TM) i5-13400", Tier::LooksEnough),
+            ("Intel(R) Core(TM) i5-12400", Tier::LooksEnough),
+            ("12th Gen Intel(R) Core(TM) i7-12700H", Tier::LooksEnough),
+            ("13th Gen Intel(R) Core(TM) i7-13700H", Tier::LooksEnough),
+            ("Intel(R) Core(TM) i7-10750H", Tier::Barely),
+            ("Intel(R) Core(TM) i5-10500H", Tier::Barely),
+            ("Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz", Tier::Barely),
+            ("Intel(R) Core(TM) i5-10600K", Tier::Barely),
+            ("Intel(R) Core(TM) i3-10110U", Tier::Cannot),
+            ("Intel(R) Celeron(R) N5105 @ 2.00GHz", Tier::Cannot),
+            ("AMD Ryzen 9 9950X3D 16-Core Processor", Tier::Enough),
+            ("AMD Ryzen 7 7800X3D 8-Core Processor", Tier::Enough),
+            ("AMD Ryzen 7 7840HS w/ Radeon 780M Graphics", Tier::Enough),
+            ("AMD Ryzen 7 8845H w/ Radeon 780M Graphics", Tier::Enough),
+            ("AMD Ryzen 5 5600X 6-Core Processor", Tier::LooksEnough),
+            ("AMD Ryzen 7 5700X 8-Core Processor", Tier::LooksEnough),
+            ("AMD Ryzen 5 6600H with Radeon Graphics", Tier::LooksEnough),
+            ("AMD Ryzen 5 3600 6-Core Processor", Tier::Barely),
+            ("AMD Ryzen 5 2600 Six-Core Processor", Tier::Barely),
+            ("AMD Ryzen 5 4600H with Radeon Graphics", Tier::Barely),
+            ("AMD Ryzen 3 1200 Quad-Core Processor", Tier::Cannot),
+            ("AMD Athlon 3000G with Radeon Vega Graphics", Tier::Cannot),
+        ];
+        for (name, want) in cases {
+            assert_eq!(classify_cpu(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_laptop_preset_reproduces_the_measured_profile() {
+        // 24 logical cores and 12 GB of VRAM is the machine the profile was measured on: the
+        // preset must land exactly on the values that were validated there.
+        let s = preset_settings(Preset::Laptop, Tier::Barely, 24, 12 * 1024 * 1024 * 1024);
+        assert_eq!(s.threads, (12, 8, 6));
+        assert_eq!(s.budgets, (1536, 1024));
+        assert!(s.series_s);
+    }
+
+    #[test]
+    fn other_machines_get_their_own_numbers() {
+        let gb = 1024 * 1024 * 1024;
+        // An 8-core, 4 GB card desktop: the same preset must not hand it laptop-sized numbers.
+        let small = preset_settings(Preset::Saver, Tier::Cannot, 8, 4 * gb);
+        assert_eq!(small.threads, (3, 2, 2));
+        assert!(small.budgets.0 <= 1024 && small.budgets.1 <= 640);
+
+        // A 32-core, 24 GB card desktop.
+        let big = preset_settings(Preset::Desktop, Tier::Enough, 32, 24 * gb);
+        assert_eq!(big.threads, (24, 15, 12));
+        assert_eq!(big.budgets, (6144, 3072));
+        assert!(!big.series_s);
+        assert!(big.threads.0 > small.threads.0);
+        assert!(big.budgets.0 > small.budgets.0);
+
+        // Unknown VRAM must still produce a usable preset rather than zeros.
+        let unknown = preset_settings(Preset::Laptop, Tier::Barely, 16, 0);
+        assert!(unknown.budgets.0 >= 256 && unknown.budgets.1 >= 128);
+    }
+
+    #[test]
+    fn auto_follows_the_memory_tier() {
+        assert_eq!(Preset::Auto.resolve(Tier::Cannot), Preset::Saver);
+        assert_eq!(Preset::Auto.resolve(Tier::Barely), Preset::Laptop);
+        assert_eq!(Preset::Auto.resolve(Tier::LooksEnough), Preset::Mid);
+        assert_eq!(Preset::Auto.resolve(Tier::Enough), Preset::Desktop);
+        // An explicit choice is never overridden by the tables.
+        assert_eq!(Preset::Desktop.resolve(Tier::Cannot), Preset::Desktop);
+    }
+
+    #[test]
+    fn every_preset_manages_only_known_variables() {
+        // Clearing MANAGED_ENV must cover everything the presets set, or switching presets
+        // would leave the previous one's values behind.
+        for (key, _) in BASE_ENV {
+            assert!(MANAGED_ENV.contains(key), "{key} is set but never cleared");
+        }
+        for extra in [
+            "VICTORY_THIN_THREADS",
+            "VICTORY_UNDER_THREADS",
+            "VICTORY_LAND_THREADS",
+            "VICTORY_CARD_BUFFERS_MB",
+            "VICTORY_CARD_WINDOWS_MB",
+        ] {
+            assert!(MANAGED_ENV.contains(&extra), "{extra} is set but never cleared");
+        }
+    }
+
+    #[test]
+    fn preset_env_is_stable_and_complete() {
+        let env = preset_env(Preset::Laptop, Tier::Barely, 24, 12 * 1024 * 1024 * 1024);
+        let get = |name: &str| -> Option<String> {
+            env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("VICTORY_THIN_THREADS").as_deref(), Some("12"));
+        assert_eq!(get("VICTORY_UNDER_THREADS").as_deref(), Some("8"));
+        assert_eq!(get("VICTORY_LAND_THREADS").as_deref(), Some("6"));
+        assert_eq!(get("VICTORY_CARD_BUFFERS_MB").as_deref(), Some("1536"));
+        assert_eq!(get("VICTORY_CARD_WINDOWS_MB").as_deref(), Some("1024"));
+        // No duplicates: a repeated key would make the result depend on iteration order.
+        let mut names: Vec<&String> = env.iter().map(|(k, _)| k).collect();
+        let before = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), before);
+    }
+
+    #[test]
+    fn device_desc_is_cleaned_but_never_second_guessed() {
+        // INF-referenced values carry "@inf,%token%;" in front of the name.
+        assert_eq!(
+            clean_device_desc("@oem12.inf,%nvidia_dev.27a0%;NVIDIA GeForce RTX 4080 Laptop GPU"),
+            "NVIDIA GeForce RTX 4080 Laptop GPU"
+        );
+        assert_eq!(
+            clean_device_desc("  @basicdisplay.inf,%msbddfallbackname%;Microsoft Basic Display Driver  "),
+            "Microsoft Basic Display Driver"
+        );
+        // A value typed by hand has no prefix and comes back untouched.
+        assert_eq!(
+            clean_device_desc("NVIDIA GeForce RTX 4090 Laptop GPU"),
+            "NVIDIA GeForce RTX 4090 Laptop GPU"
+        );
+        assert_eq!(clean_device_desc("RTX 5090"), "RTX 5090");
+    }
+
+    #[test]
+    fn the_rating_follows_whatever_name_the_user_sets() {
+        // DeviceDesc is editable on purpose: whatever it says is what this launcher believes.
+        // Names without the vendor word must still be understood.
+        for (name, want) in [
+            ("NVIDIA GeForce RTX 5090", Tier::Enough),
+            ("RTX 5090", Tier::Enough),
+            ("RTX 4090", Tier::Enough),
+            ("RTX 4060", Tier::LooksEnough),
+            ("RTX 3060", Tier::Barely),
+            ("GTX 1650", Tier::Cannot),
+            ("RX 7900 XTX", Tier::Enough),
+            ("RX 6600", Tier::Barely),
+            ("Arc A770", Tier::Enough),
+            // Something the tables do not know is shown as unknown, not guessed at.
+            ("My Fancy GPU", Tier::Unknown),
+        ] {
+            assert_eq!(classify_gpu(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn memory_tiers_follow_the_table() {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        assert_eq!(classify_ram((8.0 * gib) as u64), Tier::Cannot);
+        assert_eq!(classify_ram((15.7 * gib) as u64), Tier::Barely);
+        assert_eq!(classify_ram((16.0 * gib) as u64), Tier::Barely);
+        assert_eq!(classify_ram((32.0 * gib) as u64), Tier::LooksEnough);
+        assert_eq!(classify_ram((47.0 * gib) as u64), Tier::Enough);
+        assert_eq!(classify_ram((64.0 * gib) as u64), Tier::Enough);
+    }
+
+    #[test]
+    fn the_three_colours_are_ordered_green_to_red() {
+        let red = Tier::Cannot.color();
+        let orange = Tier::Barely.color();
+        let amber = Tier::LooksEnough.color();
+        let green = Tier::Enough.color();
+        assert_eq!(red & 0xFF, 0xC8);     // red channel high
+        assert_eq!(green >> 8 & 0xFF, 0x7A); // green channel high
+        assert_ne!(red, orange);
+        assert_ne!(orange, amber);
+        assert_ne!(amber, green);
+    }
+}
