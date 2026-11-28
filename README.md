@@ -1,6 +1,6 @@
 # ViceBox v1.0
 
-**超轻量级（< 3 MB 内存占用）Win95 经典复古兼容层启动器 & 16GB 低内存硬件自适应优化工具**
+**超轻量级（< 3 MB 内存占用）兼容层启动器 & 16GB 低内存硬件自适应优化工具**
 
 - **作者 / Author**：`@Swimmer`
 - **开源协议 / License**：GNU General Public License v3.0 (`GPL-3.0`)
@@ -15,7 +15,7 @@
 
 ## 项目简介
 
-**ViceBox** 是一个超轻量级兼容层启动器，适用于一款特定的移植游戏 VI。它内置了经过编译的 `TaynanGT/Vice-Tay`（基于 `Marvisak/VIctory`、`codec-d` 等上游贡献者成果），能够做到一键启动、游戏存档备份、四维硬件检测与低内存压缩优化，完全遵从 `GNU GPL-3.0` 开源协议。
+**ViceBox** 是一个超轻量级兼容层启动器，适用于一款特定的移植游戏 VI。它内置了经过编译的 `TaynanGT/Vice-Tay`（基于 `Marvisak/VIctory`、`codec-d` 等上游贡献者成果），能够做到一键启动、游戏存档备份、硬件检测评估与低内存压缩优化，完全遵从 `GNU GPL-3.0` 开源协议。
 
 ---
 
