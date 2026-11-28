@@ -31,7 +31,8 @@
    内置无需编译环境即可运行的 `Release` （不带性能监视器） 与 `Diag` （携带性能监视器）双版本内核，并随附完整 Git 源码镜像包（`engine\Vice-Tay-source.bundle`）。
 
 ## 运行展示
-<img width="664" height="555" alt="testscreenshot" src="https://github.com/user-attachments/assets/bef28aef-a6c4-4c80-80f2-ba836462b940" />
+<img width="664" height="555" alt="screenshot" src="https://github.com/user-attachments/assets/b006d504-cc63-46bf-912b-f6eaa6758358" />
+
 
 ---
 
@@ -39,7 +40,7 @@
 
 - **操作系统**：Windows 10 / 11 (x64)
 - **显卡与处理器**：必须支持 DirectX 12 Ultimate（Shader Model 6.6 + Mesh Shaders，例如 NVIDIA GeForce RTX 20/30/40/50 系或 AMD RX 6000/7000/9000 系）。GTX 10、900、800 Series 及以前的老卡，以及 10th Gen Intel(R) Core(TM) i3 系列及更早的 CPU 均不支持。
-- **内存与虚拟内存（重中之重）**：8GB–16GB 物理内存用户**必须**在大容量固态硬盘上将系统虚拟内存（页面文件）总提交上限调至 **48 GB 以上**（ViceBox 具备硬件评估功能，启动时会自动体检并在不足时标红提示）。
+- **内存与虚拟内存**：8GB–16GB 物理内存用户**必须**在大容量固态硬盘上将系统虚拟内存（页面文件）总提交上限调至 **48 GB 以上**（ViceBox 具备硬件评估功能，启动时会自动体检并在不足时标红提示）。
 
 ---
 
