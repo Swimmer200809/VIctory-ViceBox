@@ -27,7 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM,
+    CloseHandle, FreeLibrary, GetLastError, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT,
+    SYSTEMTIME, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CreateSolidBrush, DrawEdge, DrawTextW, FillRect, GetDC, InvalidateRect, ReleaseDC,
@@ -45,13 +46,15 @@ use windows_sys::Win32::System::SystemInformation::{
     GetLocalTime, GetLogicalProcessorInformation, GetSystemInfo, GlobalMemoryStatusEx,
     MEMORYSTATUSEX, RelationProcessorCore, SYSTEM_INFO, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
 };
-use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, GetDriveTypeW, GetLogicalDrives};
 
 /// DRIVE_FIXED, from the Win32 drive-type enumeration (stable ABI value).
 const DRIVE_FIXED: u32 = 3;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcess, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
-    PROCESS_SET_QUOTA, STARTUPINFOW, CREATE_NEW_CONSOLE,
+    PROCESS_SET_QUOTA, STARTUPINFOW, TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE,
+    CREATE_NO_WINDOW, STARTF_USESTDHANDLES,
 };
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
 use windows_sys::Win32::UI::Shell::{
@@ -95,12 +98,12 @@ fn gui_font() -> usize {
 // ---------------------------------------------------------------- layout / ids
 
 const CLIENT_W: i32 = 648;
-const CLIENT_H: i32 = 516;
+const CLIENT_H: i32 = 576;
 
 /// Window title, and the footer lines drawn at the bottom of the window. The author's name and
 /// the licence stay in the footer and in the executable's version information, so the title bar
 /// only carries the product and its version.
-const TITLE: &str = "ViceBox V1.0";
+const TITLE: &str = "ViceBox V1.1.1";
 const FOOTER_PRODUCT: &str = "ViceBox - Lightweight Launcher & 16GB Low-RAM Optimizer";
 const FOOTER_LICENSE: &str =
     "Copyright (C) 2026 @Swimmer · Licensed under the GNU General Public License v3.0 (GPL-3.0)";
@@ -117,6 +120,8 @@ const ID_WINDOWED: usize = 230;
 
 const ID_PRESET: usize = 300;
 const ID_CLEAN_MEM: usize = 301;
+const ID_BOOK: usize = 302;
+const ID_MOUSE: usize = 303;
 
 const ID_LAUNCH: usize = 201;
 const ID_WARM: usize = 202;
@@ -132,6 +137,7 @@ const ID_T_PRESET: usize = 1004;
 const ID_T_NOTE: usize = 1005;
 const ID_T_CPU: usize = 1007;
 const ID_T_COPY: usize = 1008;
+const ID_T_KEYS: usize = 1009;
 const ID_STATUS: usize = 1006;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -203,7 +209,29 @@ const MANAGED_ENV: &[&str] = &[
     "VICTORY_GAME_DIR",
     "VICTORY_FFX_DIR",
     "VICTORY_SAFE",
+    // Recording the pipeline book is what makes `warm` able to do anything at all; see
+    // BOOK_PIPELINES below.
+    "VICTORY_PIPELINE_BOOK",
+    "VICTORY_GAMEPAD_MOUSE",
 ];
+
+/// `warm` works from a book of the pipelines the title has created, and the engine only writes
+/// that book while the title runs with `VICTORY_PIPELINE_BOOK=1`. Without it the book is missing,
+/// `warm --used` prints "0 pipelines known" and exits in under a second: the button looked like it
+/// did nothing because there was nothing to warm. Recording is on by default here, so warming
+/// becomes possible after one session of play.
+const BOOK_ENV: &str = "VICTORY_PIPELINE_BOOK";
+
+/// `VICTORY_MOUSE=1` turns the mouse into camera and triggers. The keyboard is already a pad in
+/// the engine, with no setting: W/A/S/D left stick, I/J/K/L right stick, Z and C the triggers,
+/// Q and E the shoulders, Enter A, Backspace B, X and Y those buttons, the arrows the d-pad,
+/// Esc the menu button and Tab the view button.
+const MOUSE_ENV: &str = "VICTORY_GAMEPAD_MOUSE";
+
+/// The keyboard mapping the engine applies on its own, shown in the window so nobody has to
+/// guess it.
+const KEYS_HINT: &str =
+    "键盘已可直接当手柄：WASD 移动 · IJKL 视角 · Z/C 扳机 · Q/E 肩键 · 回车 A · Esc 菜单 · 方向键十字键";
 
 // ---------------------------------------------------------------- presets
 
@@ -947,6 +975,12 @@ struct State {
     preset: Preset,
     preset_env: Vec<(String, String)>,
     clean_mem: bool,
+    /// Record the pipeline book while the title runs (`VICTORY_PIPELINE_BOOK=1`), which is what
+    /// makes the warm button able to do anything.
+    record_book: bool,
+    /// `VICTORY_MOUSE=1`: the mouse turns the camera and its buttons are the triggers. The
+    /// keyboard needs no switch: the engine already maps it to the pad.
+    mouse: bool,
     warn_hwnd: isize,
     copy_hwnd: isize,
     status_hwnd: isize,
@@ -1031,6 +1065,8 @@ impl State {
             preset,
             preset_env: env,
             clean_mem: if cfg.have_clean_mem { cfg.clean_mem } else { true },
+            record_book: if cfg.have_record_book { cfg.record_book } else { true },
+            mouse: cfg.have_mouse && cfg.mouse,
             warn_hwnd: 0,
             copy_hwnd: 0,
             status_hwnd: 0,
@@ -1117,6 +1153,12 @@ struct Config {
     windowed: bool,
     clean_mem: bool,
     have_clean_mem: bool,
+    /// `book=0` in ViceBox.ini turns the pipeline book off; it is on unless that line says so.
+    record_book: bool,
+    have_record_book: bool,
+    /// `mouse=1` in ViceBox.ini: the mouse turns the camera. Off unless asked for.
+    mouse: bool,
+    have_mouse: bool,
 }
 
 fn load_config() -> Config {
@@ -1155,6 +1197,14 @@ fn load_config() -> Config {
                 cfg.clean_mem = value == "1";
                 cfg.have_clean_mem = true;
             }
+            "book" => {
+                cfg.record_book = value == "1";
+                cfg.have_record_book = true;
+            }
+            "mouse" => {
+                cfg.mouse = value == "1";
+                cfg.have_mouse = true;
+            }
             _ => {}
         }
     }
@@ -1177,12 +1227,16 @@ fn save_config(s: &State) {
          preset={}\n\
          kernel={}\n\
          windowed={}\n\
-         clean_mem={}\n",
+         clean_mem={}\n\
+         book={}\n\
+         mouse={}\n",
         s.game_dir.display(),
         preset,
         if s.kernel_release { "release" } else { "diag" },
         u8::from(s.windowed),
         u8::from(s.clean_mem),
+        u8::from(s.record_book),
+        u8::from(s.mouse),
     );
     let _ = std::fs::write(config_path(), body);
 }
@@ -1476,7 +1530,13 @@ unsafe fn spawn(engine: &Path, args: &str, console: bool) -> std::io::Result<Pro
     Ok(ProcessResult { pid: pi.dwProcessId })
 }
 
-fn apply_environment(env: &[(String, String)], windowed: bool, game_dir: &Path) {
+fn apply_environment(
+    env: &[(String, String)],
+    windowed: bool,
+    game_dir: &Path,
+    book: bool,
+    mouse: bool,
+) {
     unsafe {
         // Clear everything this launcher may have set before, so switching presets never merges
         // two of them.
@@ -1485,6 +1545,15 @@ fn apply_environment(env: &[(String, String)], windowed: bool, game_dir: &Path) 
         }
         for (key, value) in env {
             set_env(key, Some(value));
+        }
+        // Without this the title records no pipeline book and `warm` has nothing to do.
+        if book {
+            set_env(BOOK_ENV, Some("1"));
+        }
+        // The mouse turning the camera is off by default in the engine; the keyboard needs no
+        // switch at all.
+        if mouse {
+            set_env(MOUSE_ENV, Some("1"));
         }
         if !windowed {
             set_env("VICTORY_FULLSCREEN", Some("1"));
@@ -1503,7 +1572,7 @@ fn apply_environment(env: &[(String, String)], windowed: bool, game_dir: &Path) 
 
 fn launch_game() {
     // Snapshot, then let the lock go: set_status below takes it again.
-    let (engine, game_exe, game_dir, kernel_release, series_s, clean_mem, windowed, env, preset) = {
+    let (engine, game_exe, game_dir, kernel_release, series_s, clean_mem, windowed, env, preset, book, mouse) = {
         let s = st();
         (
             s.engine_exe(),
@@ -1515,6 +1584,8 @@ fn launch_game() {
             s.windowed,
             s.preset_env.clone(),
             s.preset,
+            s.record_book,
+            s.mouse,
         )
     };
     if !engine.is_file() {
@@ -1533,7 +1604,7 @@ fn launch_game() {
         set_status(&format!("写 victory.toml 失败：{e}"), true);
         return;
     }
-    apply_environment(&env, windowed, &game_dir);
+    apply_environment(&env, windowed, &game_dir, book, mouse);
     let cleaned = if clean_mem {
         unsafe { sweep_idle_memory() }.0
     } else {
@@ -1571,7 +1642,7 @@ fn preset_label(preset: Preset) -> &'static str {
 }
 
 fn run_tool(args: &str, label: &str) {
-    let (engine, game_exe, game_dir, env, windowed) = {
+    let (engine, game_exe, game_dir, env, windowed, book, mouse) = {
         let s = st();
         (
             s.engine_exe(),
@@ -1579,6 +1650,8 @@ fn run_tool(args: &str, label: &str) {
             s.game_dir.clone(),
             s.preset_env.clone(),
             s.windowed,
+            s.record_book,
+            s.mouse,
         )
     };
     if !engine.is_file() {
@@ -1593,10 +1666,178 @@ fn run_tool(args: &str, label: &str) {
         set_status(&format!("写 victory.toml 失败：{e}"), true);
         return;
     }
-    apply_environment(&env, windowed, &game_dir);
+    apply_environment(&env, windowed, &game_dir, book, mouse);
     match unsafe { spawn(&engine, args, true) } {
         Ok(p) => set_status(&format!("{label} 已开始（pid {}），进度见新开的控制台窗口", p.pid), false),
         Err(e) => set_status(&format!("{label} 启动失败：{e}"), true),
+    }
+}
+
+/// Runs a program with its output written to a file, waits for it (up to `timeout_ms`) and returns
+/// what it printed. Used to ask the engine a question before acting on the answer; redirection to a
+/// file rather than a pipe keeps the Win32 side small.
+unsafe fn capture(exe: &Path, args: &str, cwd: &Path, timeout_ms: u32) -> Option<String> {
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const CREATE_ALWAYS: u32 = 2;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    let out_path = std::env::temp_dir().join(format!("vicebox-capture-{}.txt", std::process::id()));
+    let out_w = wide(&out_path.display().to_string());
+    // The handles must be inheritable, or the child is given ones it cannot write to and its
+    // output goes nowhere.
+    let mut sa: SECURITY_ATTRIBUTES = zeroed();
+    sa.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
+    sa.bInheritHandle = 1;
+    let out_file = CreateFileW(
+        pcw(&out_w),
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        &sa,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        std::ptr::null_mut(),
+    );
+    if out_file == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // The child is given a real stdin as well: a redirected stdout with a null stdin upsets some
+    // programs, and this one has no console of its own to fall back on.
+    let nul = wide("NUL");
+    let in_file = CreateFileW(
+        pcw(&nul),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        &sa,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        std::ptr::null_mut(),
+    );
+
+    let app = wide(&exe.display().to_string());
+    let command = format!("\"{}\" {}", exe.display(), args);
+    let mut cmd: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+    let cwd_w = wide(&cwd.display().to_string());
+    let mut si: STARTUPINFOW = zeroed();
+    si.cb = size_of::<STARTUPINFOW>() as u32;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = out_file;
+    si.hStdError = out_file;
+    si.hStdInput = in_file;
+    let mut pi: PROCESS_INFORMATION = zeroed();
+    let started = CreateProcessW(
+        pcw(&app),
+        cmd.as_mut_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        1,
+        CREATE_NO_WINDOW,
+        std::ptr::null(),
+        pcw(&cwd_w),
+        &si,
+        &mut pi,
+    );
+    let text = if started != 0 {
+        if WaitForSingleObject(pi.hProcess, timeout_ms) != WAIT_OBJECT_0 {
+            TerminateProcess(pi.hProcess, 1);
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        std::fs::read_to_string(&out_path).ok()
+    } else {
+        None
+    };
+    CloseHandle(out_file);
+    if in_file != INVALID_HANDLE_VALUE {
+        CloseHandle(in_file);
+    }
+    let _ = std::fs::remove_file(&out_path);
+    text
+}
+
+/// `N pipelines known, M made before (fingerprint), …`: what the engine says its pipeline book
+/// holds. The first number is the whole book, the second what a previous `warm` finished.
+fn parse_book(text: &str) -> Option<(usize, usize)> {
+    let line = text.lines().find(|l| l.contains("pipelines known"))?;
+    let known: usize = line.split_whitespace().next()?.parse().ok()?;
+    let made = line
+        .split(" made before")
+        .next()
+        .and_then(|head| head.rsplit([' ', ',']).find(|s| !s.is_empty()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    Some((known, made))
+}
+
+/// `warm` makes host pipelines ahead of a run, from the book of pipelines the title has created.
+/// The book only exists once the title has run with recording on, so this asks the engine what the
+/// book holds first (`--limit 0` makes nothing) and says so instead of starting a job that would
+/// print "0 pipelines known" and exit.
+fn warm_pipelines() {
+    let (engine, engine_dir, game_exe, game_dir, env, windowed, book, mouse) = {
+        let s = st();
+        (
+            s.engine_exe(),
+            s.engine_dir(),
+            s.game_exe(),
+            s.game_dir.clone(),
+            s.preset_env.clone(),
+            s.windowed,
+            s.record_book,
+            s.mouse,
+        )
+    };
+    if !engine.is_file() {
+        set_status(&format!("缺少内核：{}", engine.display()), true);
+        return;
+    }
+    if !game_exe.is_file() {
+        set_status("先设置游戏目录（含 game_scarlett_master.exe）", true);
+        return;
+    }
+    if let Err(e) = write_toml(&game_dir) {
+        set_status(&format!("写 victory.toml 失败：{e}"), true);
+        return;
+    }
+    apply_environment(&env, windowed, &game_dir, book, mouse);
+
+    set_status("正在询问引擎：账簿里有多少条管线…", false);
+    let probe = unsafe { capture(&engine, "warm --used --limit 0", &engine_dir, 120_000) }
+        .unwrap_or_default();
+    match parse_book(&probe) {
+        Some((0, _)) => {
+            set_status(
+                "账簿里 0 条管线，预热无事可做：勾选「记录管线账簿」后进游戏玩一次，再来预热",
+                true,
+            );
+            return;
+        }
+        Some((known, made)) if made >= known => {
+            set_status(
+                &format!("账簿 {known} 条管线，已全部预热完成；换过驱动或内核后可用「重新预热」再跑"),
+                false,
+            );
+            return;
+        }
+        Some((known, made)) => {
+            set_status(
+                &format!("账簿 {known} 条管线，已预热 {made} 条，开始预热其余…"),
+                false,
+            );
+        }
+        None => {
+            set_status("引擎没有回报账簿状态，仍尝试开始预热（输出见控制台）", true);
+        }
+    }
+    match unsafe { spawn(&engine, "warm --used", true) } {
+        Ok(p) => set_status(
+            &format!("管线预热已开始（pid {}），进度与用时见新开的控制台窗口", p.pid),
+            false,
+        ),
+        Err(e) => set_status(&format!("管线预热启动失败：{e}"), true),
     }
 }
 
@@ -1706,6 +1947,8 @@ unsafe fn build_controls(hwnd: HWND) {
         series_s,
         windowed,
         clean_mem,
+        record_book,
+        mouse,
     ) = {
         let s = st();
         (
@@ -1727,6 +1970,8 @@ unsafe fn build_controls(hwnd: HWND) {
             s.series_s,
             s.windowed,
             s.clean_mem,
+            s.record_book,
+            s.mouse,
         )
     };
     // The game folder is searched for, never assumed; say so when it is still empty.
@@ -1863,7 +2108,7 @@ unsafe fn build_controls(hwnd: HWND) {
     );
 
     // --- the performance preset ---------------------------------------------
-    control(hwnd, "BUTTON", "性能预设（按本机自检结果推导参数）", BS_GROUPBOX as u32, 0, 8, 288, 632, 126, 0);
+    control(hwnd, "BUTTON", "性能预设与开关（按本机自检结果推导参数）", BS_GROUPBOX as u32, 0, 8, 288, 632, 178, 0);
     control(hwnd, "STATIC", "预设档位：", 0, 0, 20, 308, 66, 16, 0);
     let combo = CreateWindowExW(
         0,
@@ -1925,13 +2170,49 @@ unsafe fn build_controls(hwnd: HWND) {
         18,
         ID_CLEAN_MEM,
     );
+    control(
+        hwnd,
+        "BUTTON",
+        "记录管线账簿（管线预热的前提，进游戏时记录一次）",
+        BS_AUTOCHECKBOX as u32 | WS_GROUP | WS_TABSTOP,
+        0,
+        20,
+        396,
+        460,
+        18,
+        ID_BOOK,
+    );
+    control(
+        hwnd,
+        "BUTTON",
+        "鼠标视角（鼠标转镜头，左键开火 / 右键瞄准）",
+        BS_AUTOCHECKBOX as u32 | WS_GROUP | WS_TABSTOP,
+        0,
+        20,
+        416,
+        460,
+        18,
+        ID_MOUSE,
+    );
+    control(
+        hwnd,
+        "STATIC",
+        KEYS_HINT,
+        0,
+        0,
+        20,
+        438,
+        610,
+        14,
+        ID_T_KEYS,
+    );
 
     // --- actions ------------------------------------------------------------
-    control(hwnd, "BUTTON", "启动游戏", BS_OWNERDRAW as u32 | BS_DEFPUSHBUTTON as u32, 0, 8, 418, 120, 28, ID_LAUNCH);
-    control(hwnd, "BUTTON", "管线预热 warm --used", BS_OWNERDRAW as u32, 0, 134, 418, 150, 28, ID_WARM);
-    control(hwnd, "BUTTON", "全量扫描 shaders", BS_OWNERDRAW as u32, 0, 290, 418, 132, 28, ID_SHADERS);
-    control(hwnd, "BUTTON", "备份存档", BS_OWNERDRAW as u32, 0, 428, 418, 100, 28, ID_BACKUP);
-    control(hwnd, "BUTTON", "打开引擎目录", BS_OWNERDRAW as u32, 0, 534, 418, 106, 28, ID_OPEN_ENGINE);
+    control(hwnd, "BUTTON", "启动游戏", BS_OWNERDRAW as u32 | BS_DEFPUSHBUTTON as u32, 0, 8, 474, 120, 28, ID_LAUNCH);
+    control(hwnd, "BUTTON", "管线预热 warm --used", BS_OWNERDRAW as u32, 0, 134, 474, 150, 28, ID_WARM);
+    control(hwnd, "BUTTON", "全量扫描 shaders", BS_OWNERDRAW as u32, 0, 290, 474, 132, 28, ID_SHADERS);
+    control(hwnd, "BUTTON", "备份存档", BS_OWNERDRAW as u32, 0, 428, 474, 100, 28, ID_BACKUP);
+    control(hwnd, "BUTTON", "打开引擎目录", BS_OWNERDRAW as u32, 0, 534, 474, 106, 28, ID_OPEN_ENGINE);
 
     // --- status bar ---------------------------------------------------------
     let status = control(
@@ -1941,7 +2222,7 @@ unsafe fn build_controls(hwnd: HWND) {
         SS_LEFT as u32,
         WS_EX_CLIENTEDGE,
         8,
-        454,
+        510,
         632,
         24,
         ID_STATUS,
@@ -1949,7 +2230,7 @@ unsafe fn build_controls(hwnd: HWND) {
     st().status_hwnd = status as isize;
 
     // --- the author's mark, in the window itself ----------------------------
-    control(hwnd, "STATIC", FOOTER_PRODUCT, SS_LEFT as u32, 0, 20, 484, 620, 14, 0);
+    control(hwnd, "STATIC", FOOTER_PRODUCT, SS_LEFT as u32, 0, 20, 538, 620, 14, 0);
     let copy_line = control(
         hwnd,
         "STATIC",
@@ -1957,7 +2238,7 @@ unsafe fn build_controls(hwnd: HWND) {
         SS_LEFT as u32,
         0,
         20,
-        498,
+        552,
         620,
         14,
         ID_T_COPY,
@@ -1994,6 +2275,18 @@ unsafe fn build_controls(hwnd: HWND) {
         GetDlgItem(hwnd, ID_CLEAN_MEM as i32),
         BM_SETCHECK as u32,
         if clean_mem { BST_CHECKED } else { 0 },
+        0,
+    );
+    SendMessageW(
+        GetDlgItem(hwnd, ID_BOOK as i32),
+        BM_SETCHECK as u32,
+        if record_book { BST_CHECKED } else { 0 },
+        0,
+    );
+    SendMessageW(
+        GetDlgItem(hwnd, ID_MOUSE as i32),
+        BM_SETCHECK as u32,
+        if mouse { BST_CHECKED } else { 0 },
         0,
     );
     let _ = preset_line;
@@ -2274,8 +2567,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     s.clean_mem = checked == BST_CHECKED as usize;
                     save_config(&s);
                 }
+                ID_BOOK => {
+                    let checked = SendMessageW(GetDlgItem(hwnd, ID_BOOK as i32), BM_GETCHECK as u32, 0, 0) as usize;
+                    let on = checked == BST_CHECKED as usize;
+                    {
+                        let mut s = st();
+                        s.record_book = on;
+                        save_config(&s);
+                    }
+                    set_status(
+                        if on {
+                            "会记录管线账簿：进游戏时把用到的管线写进缓存，之后「管线预热」才有事可做"
+                        } else {
+                            "不再记录管线账簿：已记录的账簿仍在，管线预热会继续用它"
+                        },
+                        false,
+                    );
+                }
+                ID_MOUSE => {
+                    let checked = SendMessageW(GetDlgItem(hwnd, ID_MOUSE as i32), BM_GETCHECK as u32, 0, 0) as usize;
+                    let on = checked == BST_CHECKED as usize;
+                    {
+                        let mut s = st();
+                        s.mouse = on;
+                        save_config(&s);
+                    }
+                    set_status(
+                        if on {
+                            "鼠标视角已开：鼠标转镜头，左键开火、右键瞄准；灵敏度用 VICTORY_MOUSE_SENS 调"
+                        } else {
+                            "鼠标视角已关：只用手柄和键盘（WASD / IJKL / Z C / Q E）"
+                        },
+                        false,
+                    );
+                }
                 ID_LAUNCH => launch_game(),
-                ID_WARM => run_tool("warm --used", "管线预热"),
+                ID_WARM => warm_pipelines(),
                 ID_SHADERS => run_tool("shaders", "全量扫描"),
                 ID_BACKUP => match backup_saves() {
                     Ok((files, bytes)) => set_status(

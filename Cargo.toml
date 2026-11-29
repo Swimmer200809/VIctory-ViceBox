@@ -1,6 +1,6 @@
 [package]
 name = "vicebox"
-version = "1.0.0"
+version = "1.1.1"
 edition = "2021"
 authors = ["@Swimmer"]
 description = "ViceBox - Lightweight Launcher & 16GB Low-RAM Optimizer: a classic Win32 (Windows 95/2000 look) launcher for the VIctory compatibility layer"
