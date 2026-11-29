@@ -103,7 +103,7 @@ const CLIENT_H: i32 = 576;
 /// Window title, and the footer lines drawn at the bottom of the window. The author's name and
 /// the licence stay in the footer and in the executable's version information, so the title bar
 /// only carries the product and its version.
-const TITLE: &str = "ViceBox V1.1.1";
+const TITLE: &str = "ViceBox V1.1.2";
 const FOOTER_PRODUCT: &str = "ViceBox - Lightweight Launcher & 16GB Low-RAM Optimizer";
 const FOOTER_LICENSE: &str =
     "Copyright (C) 2026 @Swimmer · Licensed under the GNU General Public License v3.0 (GPL-3.0)";
@@ -207,12 +207,16 @@ const MANAGED_ENV: &[&str] = &[
     "VICTORY_FULLSCREEN",
     "VICTORY_PANEL",
     "VICTORY_GAME_DIR",
-    "VICTORY_FFX_DIR",
+    // The November 2026 engine renamed this one: `VICTORY_FFX_DIR` is no longer read, and FSR
+    // would silently go missing without the new name.
+    "VICTORY_FIDELITYFX_DIR",
     "VICTORY_SAFE",
     // Recording the pipeline book is what makes `warm` able to do anything at all; see
     // BOOK_PIPELINES below.
     "VICTORY_PIPELINE_BOOK",
     "VICTORY_GAMEPAD_MOUSE",
+    // Set by the presets on a machine of eight cores or fewer.
+    "VICTORY_PIPELINE_WORKERS",
 ];
 
 /// `warm` works from a book of the pipelines the title has created, and the engine only writes
@@ -396,18 +400,44 @@ fn preset_settings(preset: Preset, ram_tier: Tier, cores: usize, vram: u64) -> S
     }
 }
 
+/// The variables that size the card. The automatic tier leaves them to the engine.
+const CARD_BUDGET_ENV: [&str; 4] = [
+    "VICTORY_CARD_RESERVE_BUDGETS",
+    "VICTORY_CARD_BUFFERS_MIN_KB",
+    "VICTORY_CARD_BUFFERS_MB",
+    "VICTORY_CARD_WINDOWS_MB",
+];
+
 /// The environment a preset means on this machine, in a stable order.
+///
+/// Two settings used to be spelled out for every tier and are not any more, because the engine
+/// learned to size them itself (Vice-Tay, November 2026):
+/// - **the card budgets.** The engine now picks a measured memory profile from the card it finds
+///   (1536/1024 MB for a 10–19 GB NVIDIA card, its own defaults elsewhere); that profile measured
+///   27.5 fps against 16.4 for the blanket settings it replaced. Anything set here overrides it,
+///   so the automatic tier says nothing about the card and the named tiers still do, on purpose.
+/// - **the pipeline workers.** Three of them on a machine of eight cores or fewer, where the
+///   engine's default of ten left pipelines unmade at the start of the world.
 fn preset_env(preset: Preset, ram_tier: Tier, cores: usize, vram: u64) -> Vec<(String, String)> {
     let s = preset_settings(preset, ram_tier, cores, vram);
+    let automatic = preset == Preset::Auto;
     let mut out: Vec<(String, String)> = BASE_ENV
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
+    if automatic {
+        out.retain(|(key, _)| !CARD_BUDGET_ENV.contains(&key.as_str()));
+    }
     out.push(("VICTORY_THIN_THREADS".into(), s.threads.0.to_string()));
     out.push(("VICTORY_UNDER_THREADS".into(), s.threads.1.to_string()));
     out.push(("VICTORY_LAND_THREADS".into(), s.threads.2.to_string()));
-    out.push(("VICTORY_CARD_BUFFERS_MB".into(), s.budgets.0.to_string()));
-    out.push(("VICTORY_CARD_WINDOWS_MB".into(), s.budgets.1.to_string()));
+    if !automatic {
+        out.push(("VICTORY_CARD_BUFFERS_MB".into(), s.budgets.0.to_string()));
+        out.push(("VICTORY_CARD_WINDOWS_MB".into(), s.budgets.1.to_string()));
+    }
+    if cores <= 8 {
+        out.push(("VICTORY_PIPELINE_WORKERS".into(), "3".into()));
+    }
     out
 }
 
@@ -1102,18 +1132,26 @@ impl State {
 }
 
 /// The line that tells the user what the chosen preset actually does on this machine.
+///
+/// The automatic tier says nothing about the card's memory: since November 2026 the engine picks
+/// a measured profile from the card itself, and quoting a number here that it will not be given
+/// would be a lie.
 fn preset_summary(preset: Preset, ram_tier: Tier, cores: usize, vram: u64) -> String {
     let resolved = preset.resolve(ram_tier);
     let s = preset_settings(resolved, ram_tier, cores, vram);
+    let budgets = if preset == Preset::Auto {
+        "显存预算交给引擎按显卡自选".to_string()
+    } else {
+        format!("显存预算 {}/{} MB", s.budgets.0, s.budgets.1)
+    };
     format!(
-        "{} · {} · 线程 {}/{}/{} · 显存预算 {}/{} MB",
+        "{} · {} · 线程 {}/{}/{} · {}",
         preset_label(resolved),
         if s.series_s { "Series S 720p" } else { "Series X 原生" },
         s.threads.0,
         s.threads.1,
         s.threads.2,
-        s.budgets.0,
-        s.budgets.1
+        budgets
     )
 }
 
@@ -1561,10 +1599,12 @@ fn apply_environment(
         // No VICTORY_PANEL: the numbers overlay is a diagnostics panel over the picture, and this
         // launcher is for playing. Give play.ps1 -Panel to get it back.
         // Series S renders at 1280x720 and hands the upscale to AMD's FSR, which needs AMD's
-        // signed DLLs: ffx\ beside the executable.
+        // signed DLLs: ffx\ beside the executable. The engine reads their folder from
+        // `VICTORY_FIDELITYFX_DIR` since November 2026 (it was `VICTORY_FFX_DIR` before, and the
+        // old name is ignored now).
         let ffx = exe_dir().join("ffx");
         if ffx.is_dir() {
-            set_env("VICTORY_FFX_DIR", Some(&ffx.display().to_string()));
+            set_env("VICTORY_FIDELITYFX_DIR", Some(&ffx.display().to_string()));
         }
         set_env("VICTORY_GAME_DIR", Some(&game_dir.display().to_string()));
     }
@@ -2884,9 +2924,48 @@ mod tests {
             "VICTORY_LAND_THREADS",
             "VICTORY_CARD_BUFFERS_MB",
             "VICTORY_CARD_WINDOWS_MB",
+            "VICTORY_PIPELINE_WORKERS",
         ] {
             assert!(MANAGED_ENV.contains(&extra), "{extra} is set but never cleared");
         }
+    }
+
+    #[test]
+    fn the_automatic_tier_leaves_the_card_to_the_engine() {
+        // November 2026: the engine sizes the card's memory from the card it finds, and measured
+        // that profile at 27.5 fps against 16.4 for the blanket numbers. Anything the launcher sets
+        // would override it, so the automatic tier must set none of it.
+        let auto = preset_env(Preset::Auto, Tier::Barely, 24, 12 * 1024 * 1024 * 1024);
+        for key in CARD_BUDGET_ENV {
+            assert!(
+                !auto.iter().any(|(k, _)| k == key),
+                "{key} must be left to the engine on the automatic tier"
+            );
+        }
+        // A tier the user picked on purpose still says what it wants.
+        let laptop = preset_env(Preset::Laptop, Tier::Barely, 24, 12 * 1024 * 1024 * 1024);
+        for key in CARD_BUDGET_ENV {
+            assert!(
+                laptop.iter().any(|(k, _)| k == key),
+                "{key} must be set on an explicit tier"
+            );
+        }
+    }
+
+    #[test]
+    fn few_cores_get_three_pipeline_workers() {
+        let get = |cores: usize| -> Option<String> {
+            preset_env(Preset::Laptop, Tier::Barely, cores, 12 * 1024 * 1024 * 1024)
+                .into_iter()
+                .find(|(k, _)| k == "VICTORY_PIPELINE_WORKERS")
+                .map(|(_, v)| v)
+        };
+        // Upstream's own rule: ten workers beside the page-mapping threads left pipelines unmade
+        // at the start of the world on eight cores.
+        assert_eq!(get(4).as_deref(), Some("3"));
+        assert_eq!(get(8).as_deref(), Some("3"));
+        assert_eq!(get(12), None);
+        assert_eq!(get(24), None);
     }
 
     #[test]
