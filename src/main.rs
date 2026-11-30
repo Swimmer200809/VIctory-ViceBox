@@ -94,6 +94,117 @@ fn streamline_dir() -> Option<PathBuf> {
     dir.join("sl.interposer.dll").is_file().then_some(dir)
 }
 
+/// Where the engine's own F1 menu keeps what it changed: `victory-settings.txt`, in
+/// `VICTORY_HOME` when it is set, else `%LOCALAPPDATA%\victory`.
+fn menu_settings_path() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("VICTORY_HOME") {
+        return Some(PathBuf::from(home).join("victory-settings.txt"));
+    }
+    std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("victory").join("victory-settings.txt"))
+}
+
+/// What the F1 menu saved for `name`, the last line winning as it does in the engine.
+///
+/// The menu writes this file and `victory play` puts it over its own settings at every start.
+/// This launcher starts `victory run`, which does not read it, so without this a change made in
+/// the menu never came back: it looked like the menu could not save.
+fn menu_setting(name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(menu_settings_path()?).ok()?;
+    let mut found = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == name {
+                found = Some(value.trim().to_string());
+            }
+        }
+    }
+    found
+}
+
+/// What the F1 menu's DLSS and frame-generation lines mean for the engine: whether DLSS is off,
+/// which mode it runs, whether frame generation runs and at what multiple.
+///
+/// The menu writes `VICTORY_MENU_DLSS` (`off`, `quality`, `balanced`, `performance`,
+/// `ultraperformance`, `dlaa`) and `VICTORY_MENU_FRAMEGEN` (`0` off, `1..6` on, `2..6` the
+/// multiple). `fallback_framegen` is the launcher's own switch, used when the menu saved nothing.
+fn dlss_choice(
+    saved_dlss: Option<&str>,
+    saved_framegen: Option<&str>,
+    fallback_framegen: bool,
+) -> (bool, String, bool, u32) {
+    let off = matches!(saved_dlss.map(str::trim), Some("off"));
+    let mode = saved_dlss
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "off")
+        .unwrap_or("quality")
+        .to_string();
+    // `0` is an explicit "off", not a missing value: only a line that is absent or unreadable
+    // leaves the launcher's own switch in charge.
+    let saved = saved_framegen
+        .map(str::trim)
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| *n <= 6);
+    let on = match saved {
+        Some(n) => n >= 1,
+        None => fallback_framegen,
+    };
+    let times = saved.filter(|n| *n >= 2).unwrap_or(2);
+    (off, mode, on, times)
+}
+/// The saved settings that are plain environment variables, in the order the file holds them.
+///
+/// The `VICTORY_MENU_*` names are the engine's launcher arguments, not variables, and the paths
+/// stay this launcher's to choose, so both are left out.
+fn menu_env() -> Vec<(String, String)> {
+    const OURS: [&str; 18] = [
+        "VICTORY_GAME_DIR",
+        "VICTORY_FIDELITYFX_DIR",
+        "VICTORY_FFX_FG_DIR",
+        "VICTORY_STREAMLINE_DIR",
+        "VICTORY_MNK_BINDINGS",
+    "VICTORY_FRAME_INTERVAL_US",
+    "VICTORY_FRAMEGEN_X",
+    "VICTORY_TEXTURE_ROOM_PERCENT",
+    "VICTORY_MENU_DLSS",
+    "VICTORY_MENU_FRAMEGEN",
+    "VICTORY_MENU_FG_TYPE",
+    "VICTORY_MENU_CONSOLE",
+    "VICTORY_MENU_FPS",
+    "VICTORY_MENU_S_RES",
+        "VICTORY_NATIVE_MOUSE",
+        "VICTORY_PIPELINE_BOOK",
+        "VICTORY_CONFIG",
+        "VICTORY_HOME",
+    ];
+    let Some(path) = menu_settings_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() || key.starts_with("VICTORY_MENU_") || OURS.contains(&key) {
+            continue;
+        }
+        out.retain(|(k, _)| k != key);
+        out.push((key.to_string(), value.to_string()));
+    }
+    out
+}
+
 static FACE_BRUSH: OnceLock<usize> = OnceLock::new();
 
 /// The rule under the author's links.
@@ -273,6 +384,15 @@ const MANAGED_ENV: &[&str] = &[
     "VICTORY_NATIVE_MOUSE",
     "VICTORY_FSR_FRAMEGEN",
     "VICTORY_MNK_BINDINGS",
+    "VICTORY_FRAME_INTERVAL_US",
+    "VICTORY_FRAMEGEN_X",
+    "VICTORY_TEXTURE_ROOM_PERCENT",
+    "VICTORY_MENU_DLSS",
+    "VICTORY_MENU_FRAMEGEN",
+    "VICTORY_MENU_FG_TYPE",
+    "VICTORY_MENU_CONSOLE",
+    "VICTORY_MENU_FPS",
+    "VICTORY_MENU_S_RES",
     "VICTORY_MOUSE_CAPTURE",
     // What the November 2026 engine recommends for a machine short of memory: the working set
     // ceiling, levels read on demand, files read past the file cache, title buffers used in
@@ -1763,15 +1883,29 @@ fn apply_environment(
         // reached through Streamline, and it only exists on an NVIDIA card with the files fetched.
         // Everything it needs is NVIDIA's, so the launcher looks for them rather than shipping them.
         let mut used_dlss = false;
+        // What the engine's own F1 menu saved. Its `VICTORY_MENU_*` names are the engine
+        // launcher's arguments rather than variables, so they are translated here the way
+        // `victory play` translates them: without this a change made in the menu was overwritten
+        // by the launcher's own choice and looked like it had never been saved.
+        let saved_dlss = menu_setting("VICTORY_MENU_DLSS");
+        let saved_fg = menu_setting("VICTORY_MENU_FRAMEGEN");
+        let (dlss_off, dlss_mode, fg_on, fg_times) =
+            dlss_choice(saved_dlss.as_deref(), saved_fg.as_deref(), framegen);
         // Series S only, like every upscaler the engine serves: asked for on Series X it aborts
         // the run rather than being ignored.
-        if dlss && gpu_is_nvidia() && series_s {
+        if dlss && !dlss_off && gpu_is_nvidia() && series_s {
             if let Some(dir) = streamline_dir() {
                 set_env("VICTORY_STREAMLINE_DIR", Some(&dir.display().to_string()));
                 set_env("VICTORY_DLSS", Some("1"));
-                set_env("VICTORY_DLSS_MODE", Some("quality"));
-                // DLSS frame generation rides the same switch.
-                set_env("VICTORY_FRAMEGEN", Some("1"));
+                set_env("VICTORY_DLSS_MODE", Some(&dlss_mode));
+                if fg_on {
+                    set_env("VICTORY_FRAMEGEN", Some("1"));
+                    set_env("VICTORY_FRAMEGEN_X", Some(&fg_times.to_string()));
+                    // Frame generation keeps 1.5 to 2 GB of the card, which the layer would
+                    // otherwise spend on textures: leave it a fifth of the budget, as the
+                    // engine's own launcher does.
+                    set_env("VICTORY_TEXTURE_ROOM_PERCENT", Some("80"));
+                }
                 used_dlss = true;
             }
         }
@@ -1798,6 +1932,43 @@ fn apply_environment(
             }
         }
         set_env("VICTORY_GAME_DIR", Some(&game_dir.display().to_string()));
+        // The menu shows what these say, so they have to say what will actually run: `victory play`
+        // exports them for the same reason. Without them every row read "not set" after a restart,
+        // which looked like the menu had forgotten what was saved.
+        set_env(
+            "VICTORY_MENU_DLSS",
+            Some(if used_dlss { dlss_mode.as_str() } else { "off" }),
+        );
+        set_env("VICTORY_MENU_FRAMEGEN", Some(&if fg_on && used_dlss { fg_times } else { 0 }.to_string()));
+        set_env(
+            "VICTORY_MENU_FG_TYPE",
+            Some(&menu_setting("VICTORY_MENU_FG_TYPE").unwrap_or_else(|| "dlss".to_string())),
+        );
+        set_env("VICTORY_MENU_CONSOLE", Some(if series_s { "series-s" } else { "series-x" }));
+        set_env(
+            "VICTORY_MENU_FPS",
+            Some(&menu_setting("VICTORY_MENU_FPS").unwrap_or_else(|| "1000".to_string())),
+        );
+        set_env(
+            "VICTORY_MENU_S_RES",
+            Some(&menu_setting("VICTORY_MENU_S_RES").unwrap_or_else(|| "720".to_string())),
+        );
+        // What the engine's own F1 menu saved goes over all of the above, exactly as `victory
+        // play` puts it over its own settings: a change made in the menu is a change for the next
+        // start, which is what the menu promises.
+        for (key, value) in menu_env() {
+            set_env(&key, Some(&value));
+        }
+        // The frame-rate cap the menu saved is a period in microseconds; 1000 in the menu is "no
+        // cap at all".
+        if let Some(fps) = menu_setting("VICTORY_MENU_FPS") {
+            if let Ok(fps) = fps.trim().parse::<f64>() {
+                if fps > 0.0 && fps < 1000.0 {
+                    let period = (1_000_000.0 / fps).round() as u64;
+                    set_env("VICTORY_FRAME_INTERVAL_US", Some(&period.to_string()));
+                }
+            }
+        }
     }
 }
 
@@ -1839,6 +2010,18 @@ fn launch_game() {
         set_status(&format!("写 victory.toml 失败：{e}"), true);
         return;
     }
+    // What the F1 menu saved about the console and DLSS wins over the launcher's own choice: the
+    // menu is where the player changed it, and it says so on its own footer.
+    let series_s = match menu_setting("VICTORY_MENU_CONSOLE").as_deref() {
+        Some("series-x") => false,
+        Some("series-s") => true,
+        _ => series_s,
+    };
+    let dlss = dlss && !matches!(menu_setting("VICTORY_MENU_DLSS").as_deref(), Some("off"));
+    // Without DLSS — every card that is not NVIDIA — the title's own FidelityFX does the
+    // upscaling, and it only takes the Series S sizes: at Series X's output the title stops at
+    // its first upscaling. So a card without DLSS is always started as Series S.
+    let series_s = series_s || !gpu_is_nvidia();
     apply_environment(&env, windowed, &game_dir, book, mouse, framegen, series_s, phys, save_memory, dlss);
     let cleaned = if clean_mem {
         unsafe { sweep_idle_memory() }.0
@@ -1853,12 +2036,17 @@ fn launch_game() {
     match unsafe { spawn(&engine, &args, true) } {
         Ok(p) => set_status(
             &format!(
-                "已启动 {}（pid {}）· {} · {} 档 · 已清理 {} 个进程的常驻集",
+                "已启动 {}（pid {}）· {} · {} 档 · 已清理 {} 个进程的常驻集{}",
                 if kernel_release { "release 内核" } else { "diag 内核" },
                 p.pid,
                 if series_s { "Series S" } else { "Series X" },
                 preset_label(preset),
-                cleaned
+                cleaned,
+                if gpu_is_nvidia() {
+                    ""
+                } else {
+                    " · 非 N 卡：已按 Series S 启动，无 DLSS / 帧生成"
+                }
             ),
             false,
         ),
@@ -3644,6 +3832,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_menu_s_dlss_lines_decide_what_runs() {
+        // What the F1 menu saved must decide the mode and whether frame generation runs; the
+        // launcher's own switch only fills in when the menu saved nothing.
+        assert_eq!(dlss_choice(Some("performance"), Some("0"), true), (false, "performance".to_string(), false, 2));
+        assert_eq!(dlss_choice(Some("balanced"), Some("2"), false), (false, "balanced".to_string(), true, 2));
+        assert_eq!(dlss_choice(Some("dlaa"), Some("4"), true), (false, "dlaa".to_string(), true, 4));
+        assert_eq!(dlss_choice(Some("off"), Some("2"), true), (true, "quality".to_string(), true, 2));
+        // Nothing saved: the launcher's checkbox decides, the mode stays quality.
+        assert_eq!(dlss_choice(None, None, true), (false, "quality".to_string(), true, 2));
+        assert_eq!(dlss_choice(None, None, false), (false, "quality".to_string(), false, 2));
+        // A value the menu never writes is not taken as a mode.
+        assert_eq!(dlss_choice(Some(""), None, false), (false, "quality".to_string(), false, 2));
+        assert_eq!(dlss_choice(Some("nonsense"), None, false), (false, "nonsense".to_string(), false, 2));
+    }
+    #[test]
+    fn the_menu_file_goes_over_the_launcher() {
+        // What the F1 menu saved must reach the engine, and the paths must stay ours.
+        let home = std::env::temp_dir().join("vicebox-menu-file-test");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("victory-settings.txt"),
+            "VICTORY_AMBIENT=0.5\r\nVICTORY_MENU_CONSOLE=series-x\r\nVICTORY_GAME_DIR=C:\\nope\r\nVICTORY_THIN=0\r\n",
+        )
+        .unwrap();
+        std::env::set_var("VICTORY_HOME", &home);
+        let env = menu_env();
+        assert!(env.iter().any(|(k, v)| k == "VICTORY_AMBIENT" && v == "0.5"), "{env:?}");
+        assert!(env.iter().any(|(k, v)| k == "VICTORY_THIN" && v == "0"), "{env:?}");
+        assert!(!env.iter().any(|(k, _)| k.starts_with("VICTORY_MENU_")), "{env:?}");
+        assert!(!env.iter().any(|(k, _)| k == "VICTORY_GAME_DIR"), "{env:?}");
+        assert_eq!(menu_setting("VICTORY_MENU_CONSOLE").as_deref(), Some("series-x"));
+        std::env::remove_var("VICTORY_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
     #[test]
     fn the_automatic_tier_leaves_the_card_to_the_engine() {
         // November 2026: the engine sizes the card's memory from the card it finds, and measured
