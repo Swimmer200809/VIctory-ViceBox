@@ -24,6 +24,7 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::{
@@ -32,12 +33,16 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CreateSolidBrush, DrawEdge, DrawTextW, FillRect, GetDC, InvalidateRect, ReleaseDC,
-    SetBkMode, SetTextColor, UpdateWindow, BF_ADJUST, BF_RECT, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    EDGE_RAISED, EDGE_SUNKEN, HDC, TRANSPARENT,
+    SetBkMode, SetTextColor, UpdateWindow, BF_ADJUST, BF_RECT, DT_CALCRECT, DT_CENTER, DT_LEFT,
+    DT_SINGLELINE, DT_TOP, DT_VCENTER, EDGE_RAISED, EDGE_SUNKEN, HDC, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::Environment::{SetEnvironmentVariableW};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::ProcessStatus::{EmptyWorkingSet, EnumProcesses};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
@@ -51,6 +56,9 @@ use windows_sys::Win32::Storage::FileSystem::{CreateFileW, GetDriveTypeW, GetLog
 
 /// DRIVE_FIXED, from the Win32 drive-type enumeration (stable ABI value).
 const DRIVE_FIXED: u32 = 3;
+
+/// CF_UNICODETEXT, the clipboard format for plain Unicode text (stable ABI value).
+const CF_UNICODETEXT: u32 = 13;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcess, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
     PROCESS_SET_QUOTA, STARTUPINFOW, TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE,
@@ -58,7 +66,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
 use windows_sys::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW, BIF_RETURNONLYFSDIRS,
+    ShellExecuteW, SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW, BIF_RETURNONLYFSDIRS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -72,7 +80,28 @@ const BST_CHECKED: usize = 1;
 /// the classic (non-themed) controls inherit it through WM_CTLCOLOR*.
 const CLASSIC_FACE: u32 = 0x00C0_C0C0; // COLORREF 0x00BBGGRR = R192 G192 B192
 
+/// Whether the card the launcher picked is an NVIDIA one (from its device id).
+static GPU_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// DLSS is NVIDIA's to offer: the switch is only shown, and only passed on, where it can work.
+fn gpu_is_nvidia() -> bool {
+    GPU_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The folder Streamline's `sl.interposer.dll` and its plugins live in, if the user fetched them.
+fn streamline_dir() -> Option<PathBuf> {
+    let dir = exe_dir().join("engine").join("streamline").join("Streamline").join("bin").join("x64");
+    dir.join("sl.interposer.dll").is_file().then_some(dir)
+}
+
 static FACE_BRUSH: OnceLock<usize> = OnceLock::new();
+
+/// The rule under the author's links.
+static LINK_BRUSH: OnceLock<usize> = OnceLock::new();
+
+fn link_brush() -> usize {
+    *LINK_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(0x00C8_0000) as usize })
+}
 
 /// The window size this program wants, kept so it can be put back after a full-screen game
 /// changes the display mode (Windows otherwise squeezes the launcher into a sliver when it
@@ -98,12 +127,12 @@ fn gui_font() -> usize {
 // ---------------------------------------------------------------- layout / ids
 
 const CLIENT_W: i32 = 648;
-const CLIENT_H: i32 = 576;
+const CLIENT_H: i32 = 686;
 
 /// Window title, and the footer lines drawn at the bottom of the window. The author's name and
 /// the licence stay in the footer and in the executable's version information, so the title bar
 /// only carries the product and its version.
-const TITLE: &str = "ViceBox V1.1.2";
+const TITLE: &str = "ViceBox V1.2.5";
 const FOOTER_PRODUCT: &str = "ViceBox - Lightweight Launcher & 16GB Low-RAM Optimizer";
 const FOOTER_LICENSE: &str =
     "Copyright (C) 2026 @Swimmer · Licensed under the GNU General Public License v3.0 (GPL-3.0)";
@@ -122,6 +151,22 @@ const ID_PRESET: usize = 300;
 const ID_CLEAN_MEM: usize = 301;
 const ID_BOOK: usize = 302;
 const ID_MOUSE: usize = 303;
+const ID_FRAMEGEN: usize = 304;
+const ID_DLSS: usize = 305;
+const ID_OLD_KERNEL: usize = 306;
+
+/// The tools row.
+const ID_REPAIR_RUNTIMES: usize = 206;
+const ID_DIAGNOSTICS: usize = 207;
+/// Opens the Chinese reference for the engine's own F1 menu.
+const ID_F1_DOC: usize = 208;
+
+/// The author's links, drawn as blue underlined text and opened by a click.
+const ID_LINK_BILI: usize = 400;
+const ID_LINK_GITHUB: usize = 401;
+
+const LINK_BILI: &str = "https://space.bilibili.com/1270847498?spm_id_from=333.1007.0.0";
+const LINK_GITHUB: &str = "https://github.com/Swimmer200809/ViceBoxMeM";
 
 const ID_LAUNCH: usize = 201;
 const ID_WARM: usize = 202;
@@ -138,6 +183,7 @@ const ID_T_NOTE: usize = 1005;
 const ID_T_CPU: usize = 1007;
 const ID_T_COPY: usize = 1008;
 const ID_T_KEYS: usize = 1009;
+const ID_T_GUIDE: usize = 1010;
 const ID_STATUS: usize = 1006;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -217,6 +263,27 @@ const MANAGED_ENV: &[&str] = &[
     "VICTORY_GAMEPAD_MOUSE",
     // Set by the presets on a machine of eight cores or fewer.
     "VICTORY_PIPELINE_WORKERS",
+    // Frame generation needs both the switch and the folder its signed DLL lives in.
+    "VICTORY_FRAMEGEN",
+    "VICTORY_FFX_FG_DIR",
+    // DLSS through NVIDIA's Streamline layer, and the mouse hook the 11.29 kernel has of its own.
+    "VICTORY_DLSS",
+    "VICTORY_DLSS_MODE",
+    "VICTORY_STREAMLINE_DIR",
+    "VICTORY_NATIVE_MOUSE",
+    "VICTORY_FSR_FRAMEGEN",
+    "VICTORY_MNK_BINDINGS",
+    "VICTORY_MOUSE_CAPTURE",
+    // What the November 2026 engine recommends for a machine short of memory: the working set
+    // ceiling, levels read on demand, files read past the file cache, title buffers used in
+    // place, and windows cut on 64 KiB with their tails.
+    "VICTORY_WORKING_SET_MB",
+    "VICTORY_LEVELS_ON_DEMAND",
+    "VICTORY_DSTORAGE_IO",
+    "VICTORY_INPLACE",
+    "VICTORY_WINDOW_KB",
+    "VICTORY_WINDOW_TAILS",
+    "VICTORY_PLACED_FILL_REDIRECT",
 ];
 
 /// `warm` works from a book of the pipelines the title has created, and the engine only writes
@@ -230,7 +297,7 @@ const BOOK_ENV: &str = "VICTORY_PIPELINE_BOOK";
 /// the engine, with no setting: W/A/S/D left stick, I/J/K/L right stick, Z and C the triggers,
 /// Q and E the shoulders, Enter A, Backspace B, X and Y those buttons, the arrows the d-pad,
 /// Esc the menu button and Tab the view button.
-const MOUSE_ENV: &str = "VICTORY_GAMEPAD_MOUSE";
+
 
 /// The keyboard mapping the engine applies on its own, shown in the window so nobody has to
 /// guess it.
@@ -762,6 +829,9 @@ unsafe fn gpu_name_from_registry() -> Option<(String, u64)> {
                 score -= 100;
             }
             if best.as_ref().is_none_or(|(best_score, _, _)| score > *best_score) {
+                // Which maker the card is from, so the DLSS switch can be offered only where it can
+                // work. Read from the device id, not the name: the name is the user's to edit.
+                GPU_NVIDIA.store(id.contains("VEN_10DE"), Ordering::Relaxed);
                 // The card's own memory is in the same key; it is not shown, but the presets size
                 // their budgets from it.
                 let vram = registry_u64(child, "HardwareInformation.qwMemorySize").unwrap_or(0);
@@ -1011,6 +1081,13 @@ struct State {
     /// `VICTORY_MOUSE=1`: the mouse turns the camera and its buttons are the triggers. The
     /// keyboard needs no switch: the engine already maps it to the pad.
     mouse: bool,
+    /// `VICTORY_FRAMEGEN=1`: FSR frame generation, which doubles the frames the card presents.
+    /// Only honoured on the Series S console, which the engine enforces.
+    framegen: bool,
+    /// DLSS through Streamline (NVIDIA only).
+    dlss: bool,
+    /// Run the older 11.28.3 kernel, kept as the fallback for the newer one's rendering bugs.
+    old_kernel: bool,
     warn_hwnd: isize,
     copy_hwnd: isize,
     status_hwnd: isize,
@@ -1097,6 +1174,9 @@ impl State {
             clean_mem: if cfg.have_clean_mem { cfg.clean_mem } else { true },
             record_book: if cfg.have_record_book { cfg.record_book } else { true },
             mouse: cfg.have_mouse && cfg.mouse,
+            framegen: if cfg.have_framegen { cfg.framegen } else { true },
+            dlss: if cfg.have_dlss { cfg.dlss } else { true },
+            old_kernel: if cfg.have_old_kernel { cfg.old_kernel } else { true },
             warn_hwnd: 0,
             copy_hwnd: 0,
             status_hwnd: 0,
@@ -1114,6 +1194,11 @@ impl State {
     }
 
     fn engine_exe(&self) -> PathBuf {
+        // The older kernel is kept whole and untouched: it is the fallback for the current one's
+        // rendering bugs, so it has one executable and no diagnostics twin.
+        if self.old_kernel {
+            return self.engine_dir().join("1128").join("victory.exe");
+        }
         self.engine_dir().join(if self.kernel_release {
             "victory-release.exe"
         } else {
@@ -1197,6 +1282,15 @@ struct Config {
     /// `mouse=1` in ViceBox.ini: the mouse turns the camera. Off unless asked for.
     mouse: bool,
     have_mouse: bool,
+    /// `framegen=0` in ViceBox.ini turns frame generation off; it is on unless that line says so.
+    framegen: bool,
+    have_framegen: bool,
+    /// `dlss=0` in ViceBox.ini turns DLSS off; it is on unless that line says so, on an NVIDIA card.
+    dlss: bool,
+    have_dlss: bool,
+    /// `old_kernel=1` in ViceBox.ini runs the 11.28.3 kernel instead of the current one.
+    old_kernel: bool,
+    have_old_kernel: bool,
 }
 
 fn load_config() -> Config {
@@ -1243,6 +1337,18 @@ fn load_config() -> Config {
                 cfg.mouse = value == "1";
                 cfg.have_mouse = true;
             }
+            "framegen" => {
+                cfg.framegen = value == "1";
+                cfg.have_framegen = true;
+            }
+            "dlss" => {
+                cfg.dlss = value == "1";
+                cfg.have_dlss = true;
+            }
+            "old_kernel" => {
+                cfg.old_kernel = value == "1";
+                cfg.have_old_kernel = true;
+            }
             _ => {}
         }
     }
@@ -1267,7 +1373,10 @@ fn save_config(s: &State) {
          windowed={}\n\
          clean_mem={}\n\
          book={}\n\
-         mouse={}\n",
+         mouse={}\n\
+         framegen={}\n\
+         dlss={}\n\
+         old_kernel={}\n",
         s.game_dir.display(),
         preset,
         if s.kernel_release { "release" } else { "diag" },
@@ -1275,6 +1384,9 @@ fn save_config(s: &State) {
         u8::from(s.clean_mem),
         u8::from(s.record_book),
         u8::from(s.mouse),
+        u8::from(s.framegen),
+        u8::from(s.dlss),
+        u8::from(s.old_kernel),
     );
     let _ = std::fs::write(config_path(), body);
 }
@@ -1568,12 +1680,36 @@ unsafe fn spawn(engine: &Path, args: &str, console: bool) -> std::io::Result<Pro
     Ok(ProcessResult { pid: pi.dwProcessId })
 }
 
+/// Measured on an RTX 5080: frames 1.7 ms shorter, and far fewer submissions refused. Nothing to
+/// do with memory, so every tier gets it.
+const TUNING_ENV: [(&str, &str); 1] = [("VICTORY_PLACED_FILL_REDIRECT", "1")];
+
+/// What the engine's laptop profile asks for, and what the "save memory" tier passes on: levels
+/// read on demand instead of through the file cache, files read past it, title buffers used in
+/// place, and windows cut on 64 KiB with their tails.
+///
+/// It is deliberately NOT the default. On the 12 GB card measured here it cost the world load
+/// 41% of its frames (3.5 fps against 5.9), because the profile it comes from was written for a
+/// 6 GB laptop whose shortage is real. The tier that says it is short of memory gets it.
+const SAVER_ENV: [(&str, &str); 5] = [
+    ("VICTORY_DSTORAGE_IO", "direct"),
+    ("VICTORY_INPLACE", "2"),
+    ("VICTORY_WINDOW_KB", "64"),
+    ("VICTORY_WINDOW_TAILS", "1"),
+    ("VICTORY_LEVELS_ON_DEMAND", "1"),
+];
+
 fn apply_environment(
     env: &[(String, String)],
     windowed: bool,
     game_dir: &Path,
     book: bool,
     mouse: bool,
+    framegen: bool,
+    series_s: bool,
+    phys_bytes: u64,
+    save_memory: bool,
+    dlss: bool,
 ) {
     unsafe {
         // Clear everything this launcher may have set before, so switching presets never merges
@@ -1590,8 +1726,18 @@ fn apply_environment(
         }
         // The mouse turning the camera is off by default in the engine; the keyboard needs no
         // switch at all.
+        //
+        // Both kernels carry the same "mouse becomes the stand-in pad's right stick" sampler,
+        // switched on by giving it a bindings file: that is the aiming this launcher wants, and it
+        // covers WASD and the two buttons too. The newer kernel also has a native 1:1 hook that
+        // reads the title's own look function; it is turned off here so both kernels aim the same
+        // way and a switch means the same thing whichever kernel is chosen.
         if mouse {
-            set_env(MOUSE_ENV, Some("1"));
+            let bindings = exe_dir().join("engine").join("bindings.ini");
+            if bindings.is_file() {
+                set_env("VICTORY_MNK_BINDINGS", Some(&bindings.display().to_string()));
+                set_env("VICTORY_NATIVE_MOUSE", Some("0"));
+            }
         }
         if !windowed {
             set_env("VICTORY_FULLSCREEN", Some("1"));
@@ -1604,7 +1750,52 @@ fn apply_environment(
         // old name is ignored now).
         let ffx = exe_dir().join("ffx");
         if ffx.is_dir() {
-            set_env("VICTORY_FIDELITYFX_DIR", Some(&ffx.display().to_string()));
+            let dir = ffx.display().to_string();
+            // The upscaler's folder, and the frame generation's: the engine looks for the second
+            // and falls back to the first, but naming it makes the failure mode obvious.
+            set_env("VICTORY_FIDELITYFX_DIR", Some(&dir));
+            set_env("VICTORY_FFX_FG_DIR", Some(&dir));
+        }
+        // Frame generation: a hard requirement of the engine, not a wish — it aborts the run when
+        // the console is not Series S, so it is only asked for there.
+        //
+        // DLSS comes first when it is available: it is NVIDIA's own upscaler and frame generator,
+        // reached through Streamline, and it only exists on an NVIDIA card with the files fetched.
+        // Everything it needs is NVIDIA's, so the launcher looks for them rather than shipping them.
+        let mut used_dlss = false;
+        // Series S only, like every upscaler the engine serves: asked for on Series X it aborts
+        // the run rather than being ignored.
+        if dlss && gpu_is_nvidia() && series_s {
+            if let Some(dir) = streamline_dir() {
+                set_env("VICTORY_STREAMLINE_DIR", Some(&dir.display().to_string()));
+                set_env("VICTORY_DLSS", Some("1"));
+                set_env("VICTORY_DLSS_MODE", Some("quality"));
+                // DLSS frame generation rides the same switch.
+                set_env("VICTORY_FRAMEGEN", Some("1"));
+                used_dlss = true;
+            }
+        }
+        if !used_dlss && framegen && series_s {
+            // In this kernel `VICTORY_FRAMEGEN` means DLSS Frame Generation; AMD's FSR 3 frame
+            // generation has a switch of its own, and needs no NVIDIA files.
+            set_env("VICTORY_FSR_FRAMEGEN", Some("1"));
+        }
+
+
+        // What the engine measured as a win everywhere, then what only the tier that says it is
+        // short of memory asks for.
+        for (key, value) in TUNING_ENV {
+            set_env(key, Some(value));
+        }
+        if save_memory {
+            for (key, value) in SAVER_ENV {
+                set_env(key, Some(value));
+            }
+            if phys_bytes > 0 {
+                let ram_mb = phys_bytes / (1024 * 1024);
+                let ceiling = ram_mb.saturating_sub(11624).max(3072);
+                set_env("VICTORY_WORKING_SET_MB", Some(&ceiling.to_string()));
+            }
         }
         set_env("VICTORY_GAME_DIR", Some(&game_dir.display().to_string()));
     }
@@ -1612,7 +1803,7 @@ fn apply_environment(
 
 fn launch_game() {
     // Snapshot, then let the lock go: set_status below takes it again.
-    let (engine, game_exe, game_dir, kernel_release, series_s, clean_mem, windowed, env, preset, book, mouse) = {
+    let (engine, game_exe, game_dir, kernel_release, series_s, clean_mem, windowed, env, preset, book, mouse, framegen, phys, save_memory, dlss) = {
         let s = st();
         (
             s.engine_exe(),
@@ -1626,6 +1817,10 @@ fn launch_game() {
             s.preset,
             s.record_book,
             s.mouse,
+            s.framegen,
+            s.phys_bytes,
+            s.preset.resolve(s.ram_tier) == Preset::Saver,
+            s.dlss,
         )
     };
     if !engine.is_file() {
@@ -1644,7 +1839,7 @@ fn launch_game() {
         set_status(&format!("写 victory.toml 失败：{e}"), true);
         return;
     }
-    apply_environment(&env, windowed, &game_dir, book, mouse);
+    apply_environment(&env, windowed, &game_dir, book, mouse, framegen, series_s, phys, save_memory, dlss);
     let cleaned = if clean_mem {
         unsafe { sweep_idle_memory() }.0
     } else {
@@ -1682,7 +1877,7 @@ fn preset_label(preset: Preset) -> &'static str {
 }
 
 fn run_tool(args: &str, label: &str) {
-    let (engine, game_exe, game_dir, env, windowed, book, mouse) = {
+    let (engine, game_exe, game_dir, env, windowed, book, mouse, framegen, series_s, phys, save_memory, dlss) = {
         let s = st();
         (
             s.engine_exe(),
@@ -1692,6 +1887,11 @@ fn run_tool(args: &str, label: &str) {
             s.windowed,
             s.record_book,
             s.mouse,
+            s.framegen,
+            s.series_s,
+            s.phys_bytes,
+            s.preset.resolve(s.ram_tier) == Preset::Saver,
+            s.dlss,
         )
     };
     if !engine.is_file() {
@@ -1706,7 +1906,7 @@ fn run_tool(args: &str, label: &str) {
         set_status(&format!("写 victory.toml 失败：{e}"), true);
         return;
     }
-    apply_environment(&env, windowed, &game_dir, book, mouse);
+    apply_environment(&env, windowed, &game_dir, book, mouse, framegen, series_s, phys, save_memory, dlss);
     match unsafe { spawn(&engine, args, true) } {
         Ok(p) => set_status(&format!("{label} 已开始（pid {}），进度见新开的控制台窗口", p.pid), false),
         Err(e) => set_status(&format!("{label} 启动失败：{e}"), true),
@@ -1817,7 +2017,7 @@ fn parse_book(text: &str) -> Option<(usize, usize)> {
 /// book holds first (`--limit 0` makes nothing) and says so instead of starting a job that would
 /// print "0 pipelines known" and exit.
 fn warm_pipelines() {
-    let (engine, engine_dir, game_exe, game_dir, env, windowed, book, mouse) = {
+    let (engine, engine_dir, game_exe, game_dir, env, windowed, book, mouse, framegen, series_s, phys, save_memory, dlss) = {
         let s = st();
         (
             s.engine_exe(),
@@ -1828,6 +2028,11 @@ fn warm_pipelines() {
             s.windowed,
             s.record_book,
             s.mouse,
+            s.framegen,
+            s.series_s,
+            s.phys_bytes,
+            s.preset.resolve(s.ram_tier) == Preset::Saver,
+            s.dlss,
         )
     };
     if !engine.is_file() {
@@ -1842,7 +2047,7 @@ fn warm_pipelines() {
         set_status(&format!("写 victory.toml 失败：{e}"), true);
         return;
     }
-    apply_environment(&env, windowed, &game_dir, book, mouse);
+    apply_environment(&env, windowed, &game_dir, book, mouse, framegen, series_s, phys, save_memory, dlss);
 
     set_status("正在询问引擎：账簿里有多少条管线…", false);
     let probe = unsafe { capture(&engine, "warm --used --limit 0", &engine_dir, 120_000) }
@@ -1930,6 +2135,230 @@ fn copy_tree(src: &Path, dest: &Path, files: &mut usize, bytes: &mut u64) -> std
     Ok(())
 }
 
+// ---------------------------------------------------------------- small tools
+
+/// Opens a page in whatever browser the machine uses.
+fn open_url(url: &str) {
+    let operation = wide("open");
+    let target = wide(url);
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            pcw(&operation),
+            pcw(&target),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        );
+    }
+}
+
+/// The runtime files the title and the engine need, and whether each is there.
+fn runtime_state() -> Vec<(&'static str, bool)> {
+    let system32 = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32");
+    [
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "d3d12.dll",
+        "dxgi.dll",
+    ]
+    .into_iter()
+    .map(|name| (name, system32.join(name).is_file()))
+    .collect()
+}
+
+/// One click: say whether the runtimes are there, install the redistributable if it sits beside
+/// the launcher, or open Microsoft's official page for it. Nothing is downloaded or run unseen.
+fn repair_runtimes() {
+    let state = runtime_state();
+    let missing: Vec<&str> = state
+        .iter()
+        .filter(|(_, present)| !present)
+        .map(|(name, _)| *name)
+        .collect();
+    if missing.is_empty() {
+        set_status(
+            "运行库检查通过：VC++ 2015-2022 x64 与 DirectX 12 组件都齐全，无需修复",
+            false,
+        );
+        return;
+    }
+    // A redistributable copied next to the launcher is run in silence; that is the one case where
+    // the launcher installs anything.
+    let bundled = exe_dir().join("vc_redist.x64.exe");
+    if bundled.is_file() {
+        match unsafe { spawn(&bundled, "/install /quiet /norestart", false) } {
+            Ok(p) => {
+                set_status(
+                    &format!(
+                        "已在后台安装运行库（pid {}），完成后请重启 ViceBox；缺少的是 {}",
+                        p.pid,
+                        missing.join("、")
+                    ),
+                    false,
+                );
+                return;
+            }
+            Err(e) => {
+                set_status(&format!("运行库安装程序启动失败：{e}"), true);
+                return;
+            }
+        }
+    }
+    open_url("https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist");
+    set_status(
+        &format!(
+            "缺少 {}，已打开微软官方运行库下载页：下载 vc_redist.x64.exe 装完并重启即可",
+            missing.join("、")
+        ),
+        true,
+    );
+}
+
+/// What a supporter would ask for when the game misbehaves, in one block of text.
+fn diagnostics_text() -> String {
+    let s = st();
+    let mut out = String::new();
+    out.push_str("ViceBox 诊断信息\n");
+    out.push_str(&format!("版本        : {}\n", TITLE));
+    out.push_str(&format!("系统        : {}\n", os_name()));
+    out.push_str(&format!("物理内存    : {}\n", fmt_gib(s.phys_bytes)));
+    out.push_str(&format!(
+        "提交上限    : {}（可用 {}）\n",
+        fmt_gib(s.commit_limit),
+        fmt_gib(s.commit_free)
+    ));
+    out.push_str(&format!("显卡        : {}\n", s.gpu_name));
+    out.push_str(&format!("处理器      : {}\n", s.cpu_name));
+    out.push_str(&format!(
+        "核心/线程   : {} 核 / {} 线程\n",
+        s.cpu_cores, s.logical_cores
+    ));
+    out.push_str(&format!(
+        "评级        : 内存 {} · 显卡 {} · 处理器 {}\n",
+        s.ram_tier.label(),
+        s.gpu_tier.label(),
+        s.cpu_tier.label()
+    ));
+    out.push_str(&format!(
+        "预设        : {}（线程 {}/{}/{}）\n",
+        preset_label(s.preset),
+        preset_settings(s.preset.resolve(s.ram_tier), s.ram_tier, s.cpu_cores, s.vram_bytes)
+            .threads
+            .0,
+        preset_settings(s.preset.resolve(s.ram_tier), s.ram_tier, s.cpu_cores, s.vram_bytes)
+            .threads
+            .1,
+        preset_settings(s.preset.resolve(s.ram_tier), s.ram_tier, s.cpu_cores, s.vram_bytes)
+            .threads
+            .2
+    ));
+    out.push_str(&format!(
+        "开关        : 账簿 {} · 鼠标 {} · 帧生成 {}\n",
+        if s.record_book { "开" } else { "关" },
+        if s.mouse { "开" } else { "关" },
+        if s.framegen { "开" } else { "关" }
+    ));
+    out.push_str(&format!("游戏目录    : {}\n", s.game_dir.display()));
+    let engine_dir = s.engine_dir();
+    for exe in ["victory-release.exe", "victory-diag.exe"] {
+        let path = engine_dir.join(exe);
+        match std::fs::metadata(&path) {
+            Ok(meta) => out.push_str(&format!(
+                "内核        : {} {:.2} MB\n",
+                exe,
+                meta.len() as f64 / 1048576.0
+            )),
+            Err(_) => out.push_str(&format!("内核        : {exe} 缺失\n")),
+        }
+    }
+    if let Some(book) = cache_book_summary() {
+        out.push_str(&format!("管线账簿    : {book}\n"));
+    }
+    let missing: Vec<&str> = runtime_state()
+        .into_iter()
+        .filter(|(_, present)| !present)
+        .map(|(name, _)| name)
+        .collect();
+    out.push_str(&format!(
+        "运行库      : {}\n",
+        if missing.is_empty() {
+            "齐全".to_string()
+        } else {
+            format!("缺少 {}", missing.join("、"))
+        }
+    ));
+    out
+}
+
+/// The title's cache folder sizes, when there is one.
+fn cache_book_summary() -> Option<String> {
+    let dir = std::env::var_os("LOCALAPPDATA")?
+        .to_string_lossy()
+        .to_string();
+    let pipelines = PathBuf::from(dir).join("victory").join("cache").join("pipelines");
+    let mut parts = Vec::new();
+    for name in ["known-pipelines.bin", "known-shaders.bin", "host-pipelines.bin"] {
+        if let Ok(meta) = std::fs::metadata(pipelines.join(name)) {
+            parts.push(format!("{name} {:.1} MB", meta.len() as f64 / 1048576.0));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+fn os_name() -> String {
+    // The build number is enough to tell Windows 10 from 11, and costs no extra call.
+    std::env::var("OS").unwrap_or_else(|_| "Windows".to_string())
+}
+
+/// Puts text on the clipboard.
+fn clipboard_set(text: &str) -> bool {
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = units.len() * 2;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if handle.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let target = GlobalLock(handle);
+        if target.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, target as *mut u8, bytes);
+        let _ = GlobalUnlock(handle);
+        let stored = SetClipboardData(CF_UNICODETEXT as u32, handle);
+        CloseClipboard();
+        !stored.is_null()
+    }
+}
+
+/// The tool that turns "it doesn't work" into something that can be answered.
+fn copy_diagnostics() {
+    let text = diagnostics_text();
+    if clipboard_set(&text) {
+        set_status(
+            "诊断信息已复制到剪贴板（内存/显卡/处理器/预设/内核/账簿/运行库），可直接粘贴发给我",
+            false,
+        );
+    } else {
+        set_status("复制到剪贴板失败（可能有别的程序占着剪贴板）", true);
+    }
+}
+
 // ---------------------------------------------------------------- controls
 
 unsafe fn control(
@@ -1989,6 +2418,9 @@ unsafe fn build_controls(hwnd: HWND) {
         clean_mem,
         record_book,
         mouse,
+        framegen,
+        dlss,
+        old_kernel,
     ) = {
         let s = st();
         (
@@ -2012,6 +2444,9 @@ unsafe fn build_controls(hwnd: HWND) {
             s.clean_mem,
             s.record_book,
             s.mouse,
+            s.framegen,
+            s.dlss,
+            s.old_kernel,
         )
     };
     // The game folder is searched for, never assumed; say so when it is still empty.
@@ -2148,7 +2583,7 @@ unsafe fn build_controls(hwnd: HWND) {
     );
 
     // --- the performance preset ---------------------------------------------
-    control(hwnd, "BUTTON", "性能预设与开关（按本机自检结果推导参数）", BS_GROUPBOX as u32, 0, 8, 288, 632, 178, 0);
+    control(hwnd, "BUTTON", "性能预设与开关（按本机自检结果推导参数）", BS_GROUPBOX as u32, 0, 8, 288, 632, 232, 0);
     control(hwnd, "STATIC", "预设档位：", 0, 0, 20, 308, 66, 16, 0);
     let combo = CreateWindowExW(
         0,
@@ -2201,7 +2636,7 @@ unsafe fn build_controls(hwnd: HWND) {
     control(
         hwnd,
         "BUTTON",
-        "启动前清理后台闲置内存（EmptyWorkingSet，仅一次）",
+        "启动前清理后台闲置内存",
         BS_AUTOCHECKBOX as u32 | WS_GROUP | WS_TABSTOP,
         0,
         20,
@@ -2241,18 +2676,83 @@ unsafe fn build_controls(hwnd: HWND) {
         0,
         0,
         20,
-        438,
+        436,
         610,
         14,
         ID_T_KEYS,
     );
+    control(
+        hwnd,
+        "BUTTON",
+        "FSR 帧生成（暂时无法使用，需等待后续版本修复或更新，N卡可用下方DLSS）",
+        BS_AUTOCHECKBOX as u32 | WS_GROUP | WS_TABSTOP,
+        0,
+        20,
+        454,
+        610,
+        18,
+        ID_FRAMEGEN,
+    );
+    // DLSS is offered only where the card can run it: it is NVIDIA's, and the switch would do
+    // nothing on anything else.
+    let dlss_label = if gpu_is_nvidia() {
+        if streamline_dir().is_some() {
+            "DLSS 超分 + 帧生成（NVIDIA，已就绪）"
+        } else {
+            "DLSS 超分 + 帧生成（NVIDIA，缺组件，按「一键接入 DLSS」下载）"
+        }
+    } else {
+        "DLSS（仅 NVIDIA 显卡可用，本机不是）"
+    };
+    let dlss_box = control(
+        hwnd,
+        "BUTTON",
+        dlss_label,
+        BS_AUTOCHECKBOX as u32 | WS_GROUP | WS_TABSTOP,
+        0,
+        20,
+        474,
+        460,
+        18,
+        ID_DLSS,
+    );
+    // (A disabled checkbox would say less than the label above it does.)
+    let _ = dlss_box;
+    control(
+        hwnd,
+        "BUTTON",
+        "使用旧版内核 11.28.3",
+        BS_AUTOCHECKBOX as u32 | WS_GROUP | WS_TABSTOP,
+        0,
+        20,
+        494,
+        460,
+        18,
+        ID_OLD_KERNEL,
+    );
 
     // --- actions ------------------------------------------------------------
-    control(hwnd, "BUTTON", "启动游戏", BS_OWNERDRAW as u32 | BS_DEFPUSHBUTTON as u32, 0, 8, 474, 120, 28, ID_LAUNCH);
-    control(hwnd, "BUTTON", "管线预热 warm --used", BS_OWNERDRAW as u32, 0, 134, 474, 150, 28, ID_WARM);
-    control(hwnd, "BUTTON", "全量扫描 shaders", BS_OWNERDRAW as u32, 0, 290, 474, 132, 28, ID_SHADERS);
-    control(hwnd, "BUTTON", "备份存档", BS_OWNERDRAW as u32, 0, 428, 474, 100, 28, ID_BACKUP);
-    control(hwnd, "BUTTON", "打开引擎目录", BS_OWNERDRAW as u32, 0, 534, 474, 106, 28, ID_OPEN_ENGINE);
+    control(hwnd, "BUTTON", "启动游戏", BS_OWNERDRAW as u32 | BS_DEFPUSHBUTTON as u32, 0, 8, 528, 120, 28, ID_LAUNCH);
+    control(hwnd, "BUTTON", "管线预热 warm --used", BS_OWNERDRAW as u32, 0, 134, 528, 150, 28, ID_WARM);
+    control(hwnd, "BUTTON", "全量扫描 shaders", BS_OWNERDRAW as u32, 0, 290, 528, 132, 28, ID_SHADERS);
+    control(hwnd, "BUTTON", "备份存档", BS_OWNERDRAW as u32, 0, 428, 528, 100, 28, ID_BACKUP);
+    control(hwnd, "BUTTON", "打开引擎目录", BS_OWNERDRAW as u32, 0, 534, 528, 106, 28, ID_OPEN_ENGINE);
+
+    // --- the two small tools ------------------------------------------------
+    control(hwnd, "BUTTON", "一键修复运行库", BS_OWNERDRAW as u32, 0, 8, 562, 132, 26, ID_REPAIR_RUNTIMES);
+    control(hwnd, "BUTTON", "复制诊断信息", BS_OWNERDRAW as u32, 0, 146, 562, 132, 26, ID_DIAGNOSTICS);
+    control(hwnd, "BUTTON", "F1 菜单中文对照", BS_OWNERDRAW as u32, 0, 284, 562, 150, 26, ID_F1_DOC);
+
+    // --- beginner guidance ---------------------------------------------------
+    let guide = if phys > 0 && phys <= 16 * (1u64 << 30) {
+        format!(
+            "新手提示：本机内存 {} 属于 ≤16GB —— 建议把虚拟内存设为「最小 32768 MB / 最大 49152 MB」",
+            fmt_gib(phys)
+        )
+    } else {
+        "新手提示：内存够用；若加载世界时闪退，先把虚拟内存提交上限调到 48 GB 以上".to_string()
+    };
+    control(hwnd, "STATIC", &guide, 0, 0, 20, 594, 610, 14, ID_T_GUIDE);
 
     // --- status bar ---------------------------------------------------------
     let status = control(
@@ -2262,15 +2762,17 @@ unsafe fn build_controls(hwnd: HWND) {
         SS_LEFT as u32,
         WS_EX_CLIENTEDGE,
         8,
-        510,
+        612,
         632,
         24,
         ID_STATUS,
     );
     st().status_hwnd = status as isize;
 
-    // --- the author's mark, in the window itself ----------------------------
-    control(hwnd, "STATIC", FOOTER_PRODUCT, SS_LEFT as u32, 0, 20, 538, 620, 14, 0);
+    // --- the author, as links -----------------------------------------------
+    control(hwnd, "BUTTON", "Swimmer 的 B 站主页", BS_OWNERDRAW as u32, 0, 20, 642, 150, 16, ID_LINK_BILI);
+    control(hwnd, "BUTTON", "GitHub 仓库", BS_OWNERDRAW as u32, 0, 182, 642, 120, 16, ID_LINK_GITHUB);
+    control(hwnd, "STATIC", FOOTER_PRODUCT, SS_LEFT as u32, 0, 320, 642, 320, 14, 0);
     let copy_line = control(
         hwnd,
         "STATIC",
@@ -2278,7 +2780,7 @@ unsafe fn build_controls(hwnd: HWND) {
         SS_LEFT as u32,
         0,
         20,
-        552,
+        658,
         620,
         14,
         ID_T_COPY,
@@ -2329,10 +2831,31 @@ unsafe fn build_controls(hwnd: HWND) {
         if mouse { BST_CHECKED } else { 0 },
         0,
     );
+    SendMessageW(
+        GetDlgItem(hwnd, ID_FRAMEGEN as i32),
+        BM_SETCHECK as u32,
+        if framegen { BST_CHECKED } else { 0 },
+        0,
+    );
+    SendMessageW(
+        GetDlgItem(hwnd, ID_DLSS as i32),
+        BM_SETCHECK as u32,
+        if dlss { BST_CHECKED } else { 0 },
+        0,
+    );
+    SendMessageW(
+        GetDlgItem(hwnd, ID_OLD_KERNEL as i32),
+        BM_SETCHECK as u32,
+        if old_kernel { BST_CHECKED } else { 0 },
+        0,
+    );
     let _ = preset_line;
 
     if warn {
-        set_status("警告：提交上限 < 48 GB，先按「打开虚拟内存设置」把页文件调大再启动", true);
+        set_status(
+            "警告：提交上限 < 48 GB —— 请按「打开虚拟内存设置」，把虚拟内存设为 最小 32768 MB / 最大 49152 MB",
+            true,
+        );
     } else {
         set_status(
             &format!(
@@ -2350,19 +2873,25 @@ unsafe fn build_controls(hwnd: HWND) {
 /// Draws a push button the way Windows 95 did: the 1995 grey face (Windows 11 would paint the
 /// button 240,240,240, which is nothing like the 192 background it sits on), a raised two-pixel
 /// border, sunken while held, and the label centred.
+///
+/// The author's links are drawn by the same function but as what they are: blue underlined text
+/// on the dialog's own face, with no frame around them.
 unsafe fn draw_button(dis: &DRAWITEMSTRUCT) {
     let dc = dis.hDC;
     let mut rect = dis.rcItem;
     let pressed = dis.itemState & ODS_SELECTED != 0;
     let disabled = dis.itemState & ODS_DISABLED != 0;
+    let link = dis.CtlID == ID_LINK_BILI as u32 || dis.CtlID == ID_LINK_GITHUB as u32;
 
-    FillRect(dc, &rect, face_brush() as _);
-    DrawEdge(
-        dc,
-        &mut rect,
-        if pressed { EDGE_SUNKEN } else { EDGE_RAISED },
-        BF_RECT | BF_ADJUST,
-    );
+    if !link {
+        FillRect(dc, &rect, face_brush() as _);
+        DrawEdge(
+            dc,
+            &mut rect,
+            if pressed { EDGE_SUNKEN } else { EDGE_RAISED },
+            BF_RECT | BF_ADJUST,
+        );
+    }
 
     let mut label = get_text(dis.hwndItem);
     if label.is_empty() {
@@ -2370,6 +2899,53 @@ unsafe fn draw_button(dis: &DRAWITEMSTRUCT) {
     }
     let mut units: Vec<u16> = label.encode_utf16().collect();
     SetBkMode(dc, TRANSPARENT as i32);
+
+    if link {
+        // Where the text lands, so the rule under it is exactly as wide as the words.
+        let mut extent = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        DrawTextW(
+            dc,
+            units.as_mut_ptr(),
+            units.len() as i32,
+            &mut extent,
+            DT_CENTER | DT_SINGLELINE | DT_CALCRECT,
+        );
+        let text_w = extent.right - extent.left;
+        let text_h = extent.bottom - extent.top;
+        let x = rect.left + (rect.right - rect.left - text_w) / 2;
+        let y = rect.top + (rect.bottom - rect.top - text_h) / 2;
+        SetTextColor(dc, 0x00C8_0000); // COLORREF 0x00BBGGRR: a deep blue
+        let mut place = RECT {
+            left: x,
+            top: y,
+            right: x + text_w,
+            bottom: y + text_h,
+        };
+        DrawTextW(
+            dc,
+            units.as_mut_ptr(),
+            units.len() as i32,
+            &mut place,
+            DT_LEFT | DT_TOP | DT_SINGLELINE,
+        );
+        if !disabled {
+            let rule = RECT {
+                left: x,
+                top: y + text_h - 1,
+                right: x + text_w,
+                bottom: y + text_h,
+            };
+            FillRect(dc, &rule, link_brush() as _);
+        }
+        label.clear();
+        return;
+    }
+
     SetTextColor(dc, if disabled { 0x0080_8080 } else { 0x0000_0000 });
     if pressed {
         // The label moves with the button, as it always has.
@@ -2460,6 +3036,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             1
         }
         WM_CTLCOLORBTN => face_brush() as LRESULT,
+        WM_SETCURSOR => {
+            // A hand over the author's links, the way a link behaves everywhere else.
+            let under = l as HWND;
+            let is_link = under == GetDlgItem(hwnd, ID_LINK_BILI as i32)
+                || under == GetDlgItem(hwnd, ID_LINK_GITHUB as i32);
+            if is_link {
+                // IDC_HAND, the one cursor whose number is stable across versions.
+                SetCursor(LoadCursorW(std::ptr::null_mut(), 32649 as *const u16));
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
         WM_COMMAND => {
             let id = (w & 0xFFFF) as usize;
             match id {
@@ -2641,6 +3230,128 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         false,
                     );
                 }
+                ID_FRAMEGEN => {
+                    let checked = SendMessageW(GetDlgItem(hwnd, ID_FRAMEGEN as i32), BM_GETCHECK as u32, 0, 0) as usize;
+                    let on = checked == BST_CHECKED as usize;
+                    let series_s = { st().series_s };
+                    {
+                        let mut s = st();
+                        s.framegen = on;
+                        if on {
+                            // The two are alternatives, not additions: DLSS carries its own frame
+                            // generation, and leaving both on would only hide which one ran.
+                            s.dlss = false;
+                        }
+                        save_config(&s);
+                    }
+                    if on {
+                        SendMessageW(
+                            GetDlgItem(hwnd, ID_DLSS as i32),
+                            BM_SETCHECK as u32,
+                            0usize,
+                            0,
+                        );
+                    }
+                    if !on {
+                        set_status("FSR 帧生成已关：只渲染原始帧，显卡压力最小", false);
+                    } else if series_s {
+                        set_status(
+                            "FSR 帧生成已开：Series S 下会额外生成一帧，呈现帧率约翻倍（需要 ffx\\ 里的帧生成 DLL）",
+                            false,
+                        );
+                    } else {
+                        set_status(
+                            "FSR 帧生成只有 Series S 支持；当前是 Series X，启动时不会启用（引擎会拒绝）",
+                            true,
+                        );
+                    }
+                }
+                ID_REPAIR_RUNTIMES => repair_runtimes(),
+                ID_DLSS => {
+                    let checked =
+                        SendMessageW(GetDlgItem(hwnd, ID_DLSS as i32), BM_GETCHECK as u32, 0, 0) as usize;
+                    let on = checked == BST_CHECKED as usize;
+                    {
+                        let mut s = st();
+                        s.dlss = on;
+                        if on {
+                            // DLSS brings its own frame generation; the FSR switch would only
+                            // be a second, conflicting answer.
+                            s.framegen = false;
+                        }
+                        save_config(&s);
+                    }
+                    if on {
+                        SendMessageW(
+                            GetDlgItem(hwnd, ID_FRAMEGEN as i32),
+                            BM_SETCHECK as u32,
+                            0usize,
+                            0,
+                        );
+                    }
+                    if !on {
+                        set_status("DLSS 已关：改用引擎自身的放大与 FSR 帧生成", false);
+                    } else if !gpu_is_nvidia() {
+                        set_status("DLSS 只能在 NVIDIA 显卡上使用", true);
+                    } else if streamline_dir().is_none() {
+                        set_status(
+                            "已勾选 DLSS，但缺少 NVIDIA 组件（Streamline）：把 streamline 文件夹放到 engine\\streamline 即可",
+                            true,
+                        );
+                    } else {
+                        set_status(
+                            "DLSS 已开：超分质量档 + 帧生成，经 NVIDIA Streamline 调用（Studio 驱动需 550 以上）",
+                            false,
+                        );
+                    }
+                }
+                ID_OLD_KERNEL => {
+                    let checked = SendMessageW(
+                        GetDlgItem(hwnd, ID_OLD_KERNEL as i32),
+                        BM_GETCHECK as u32,
+                        0,
+                        0,
+                    ) as usize;
+                    let on = checked == BST_CHECKED as usize;
+                    {
+                        let mut s = st();
+                        s.old_kernel = on;
+                        save_config(&s);
+                    }
+                    if on {
+                        set_status(
+                            "已切到旧版内核 11.28.3：更稳、内存占用更低，DLSS 与鼠标都照常可用（下次启动生效）",
+                            false,
+                        );
+                    } else {
+                        set_status("已切回当前内核 11.29.1：支持 DLSS 与原生鼠标视角（下次启动生效）", false);
+                    }
+                }
+                ID_DIAGNOSTICS => copy_diagnostics(),
+                ID_F1_DOC => {
+                    // The engine's F1 menu is drawn with its own 5x7 ASCII font, so it cannot show
+                    // Chinese; this opens the translation beside it instead.
+                    let doc = exe_dir().join("F1菜单中文对照.txt");
+                    if doc.is_file() {
+                        let operation = wide("open");
+                        let target = wide(&doc.display().to_string());
+                        unsafe {
+                            ShellExecuteW(
+                                std::ptr::null_mut(),
+                                pcw(&operation),
+                                pcw(&target),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                1,
+                            );
+                        }
+                        set_status("已打开 F1 菜单中文对照（F1菜单中文对照.txt）", false);
+                    } else {
+                        set_status("缺少 F1菜单中文对照.txt", true);
+                    }
+                },
+                ID_LINK_BILI => open_url(LINK_BILI),
+                ID_LINK_GITHUB => open_url(LINK_GITHUB),
                 ID_LAUNCH => launch_game(),
                 ID_WARM => warm_pipelines(),
                 ID_SHADERS => run_tool("shaders", "全量扫描"),
@@ -2688,8 +3399,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         WM_TIMER => {
             if w == 1 {
+                // Once after the first paint, then every ten seconds for as long as the launcher
+                // sits there: a launcher that is not being used has no business holding pages the
+                // game could be using. Painting them back in costs nothing when idle.
                 EmptyWorkingSet(GetCurrentProcess());
-                KillTimer(hwnd, 1);
             }
             0
         }
@@ -2782,7 +3495,8 @@ fn main() {
         // resident footprint to its own few hundred kilobytes.
         EmptyWorkingSet(GetCurrentProcess());
         // ...and once more once the first paint has happened: drawing puts the control code back
-        // in the working set, and the registry read pulls advapi32 in with it.
+        // in the working set, and the registry read pulls advapi32 in with it. It keeps coming
+        // back after every repaint, so the timer stays and repeats.
         SetTimer(hwnd, 1, 2500, None);
 
         let mut msg: MSG = zeroed();

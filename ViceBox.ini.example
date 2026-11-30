@@ -1,0 +1,11 @@
+﻿# ViceBox - Lightweight Launcher & 16GB Low-RAM Optimizer
+# Copyright (C) 2026 @Swimmer
+# 首次运行会自动生成/补全本文件；game_dir 请填你自己的合法游戏目录。
+# game_dir=D:\Your\Game\Folder
+preset=auto
+kernel=release
+windowed=0
+clean_mem=1
+book=1
+mouse=0
+framegen=1

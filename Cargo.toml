@@ -1,6 +1,6 @@
 [package]
 name = "vicebox"
-version = "1.1.2"
+version = "1.2.5"
 edition = "2021"
 authors = ["@Swimmer"]
 description = "ViceBox - Lightweight Launcher & 16GB Low-RAM Optimizer: a classic Win32 (Windows 95/2000 look) launcher for the VIctory compatibility layer"
@@ -21,8 +21,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_Environment",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
