@@ -2,15 +2,31 @@
 
 **超轻量级（常驻 0.08 MB）兼容层启动器 · 16GB 低内存自适应 · DLSS / FSR 双通道 · 游戏内 F1 菜单全中文**
 
-- **作者 / Author**：`@Swimmer`
+- **作者 / Author**：`@Swimmer` [BillBill@Swimmer](https://space.bilibili.com/1270847498?spm_id_from=333.40164.0.0)          [X@Katyusha](https://x.com/Katyusha_TW)
 - **开源协议 / License**：GNU General Public License v3.0 (`GPL-3.0`)
 
 ---
 
 ## 免责声明
 
-本压缩包仅包含开源启动器、GPL-3.0 兼容层二进制与源码，以及 NVIDIA 官方发布的 Streamline 组件（按其自身许可证附带）、AMD FidelityFX 渲染组件。**不包含任何游戏本体文件、`.rpf` 资产或版权素材**。用户需自行准备本地合法游戏目录并在启动器中指定路径。
+本压缩包仅包含开源启动器、GPL-3.0 兼容层二进制与源码，以及 NVIDIA 官方发布的 Streamline 组件（按其自身许可证附带）、AMD FidelityFX 渲染组件。**不包含任何游戏本体文件、`.rpf` 资产或版权素材**。用户需自行准备本地合法游戏目录并在启动器中指定路径。部分由vibe辅助创作。
 
+ViceBox是一个超轻量级兼容层启动器 适用于一款特定的移植游戏6。它包含了经过编译的TaynanGT/Vice-Tay（基于 Marvisak/VIctory、codec-d 等上游贡献者成果） 能够做到一键启动、游戏存档备份、硬件检测、内存压缩等功能。遵从GNU GPL-3.0。
+
+## 核心特性
+
+1. 极致轻量化与经典复古界面：采用纯Rust+原生Win32 API 编写（主程序仅215KB，运行时自身物理内存占用低于3MB），绝不与游戏抢占宝贵内存。
+2. 一键启动，无需编译。支持游戏存档备份、四维硬件自动自检与参数推导：启动瞬间自动探测 CPU 线程数、物理内存、系统虚拟内存总提交上限及独立显卡型号/显存（支持 NVIDIA 与 AMD 双阵营），自动匹配最佳显存预算与线程档位。同时，一键备份存档可以防止游玩存档因意外错误丢失。
+3. 16GB 游戏本防爆内存插件：针对 16GB 内存笔记本默认易触发 OOM 崩溃的痛点，内置低内存主动回收策略、启动前单次后台工作集清理（EmptyWorkingSet）以及虚拟内存< 48 GB时的拦截向导。
+4. 双离线内核 + 完整源码内置：内置无需编译环境即可运行的  Release 与 Diag 双版本内核，并随附完整 Git 源码镜像包（engine\\Vice-Tay-source.bundle）。
+
+## 系统硬件与虚拟内存推荐要求
+
+操作系统：Windows 10（22H2 2022年10月18日） / 11 (x64)
+
+显卡：必须支持 DirectX 12 Ultimate（Shader Model 6.6 + Mesh Shaders，例如 NVIDIA GeForce RTX 20/30/40/50 系或 AMD RX 6000/7000/9000 系    GTX10、900、800 Series及以前的老卡、10th Gen Intel（R）Core（TM）i3系列及更早的CPU 则不支持。
+
+内存与虚拟内存【重要】：8GB–16GB 物理内存用户必须在大容量固态硬盘上将系统虚拟内存（页面文件）总提交上限调至 48 GB 以上（ViceBox具备了硬件评估功能，启动时会自动体检并在不足时标红提示）。
 
 ## 这一版（v1.2.5）更新了什么
 
@@ -32,6 +48,9 @@
 ### 3. 游戏内 F1 菜单汉化
 
 F1 DLSS设置菜单现已完全汉化。
+演示图片<img width="983" height="892" alt="image" src="https://github.com/user-attachments/assets/45046380-f292-4ee2-8fb9-9a3ae4a71b64" /><img width="995" height="886" alt="image" src="https://github.com/user-attachments/assets/3038edfa-b8ca-4e18-86e6-d4d9955169eb" />
+
+
 
 ### 4. 三个实用工具
 
@@ -80,6 +99,9 @@ F1 DLSS设置菜单现已完全汉化。
 5. 游戏里按 **F1** 打开设置菜单（中文）。
 
 **第一次使用建议**：先按「一键修复运行库」确认组件齐全；16GB（及以下）内存的机器按界面上的提示把虚拟内存设为「最小 32768 MB / 最大 49152 MB」。
+
+## 运行截图
+<img width="664" height="725" alt="testscreenshot" src="https://github.com/user-attachments/assets/ead8d526-be06-4e57-9819-c8bde5657193" />
 
 
 ## 目录结构
